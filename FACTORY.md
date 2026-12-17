@@ -74,7 +74,7 @@ The Claude seats run on a Claude Pro subscription, with usage credits as the fal
 | Kick-off repository, 15.12.2026 | Our offline gate said "only what the repository contains"; the official rules let builds fetch third-party dependencies | The gate forbids network only at run time |
 | Kick-off repository | Gate 2 counts only `@handle` mentions typed in chat messages; our briefs could point at a path instead of carrying the spec | Mandates require typed `@handle` addressing and the full task and spec pasted into every brief |
 | Kick-off repository | Review was against the plan; the graded suite is mostly held back | Review against every requirement in the spec, limits included; the reviewer runs the checks itself; the stage sequence and "one check at a time" are in the mandates |
-| Toy track | TODO | TODO |
+| Toy track, 17.12.2026 | All four toy stages in one new room with no human input: 3 h 53 min from the task to the closing report, about $13.85 (table below). Plan review closed in one cycle per stage, with its blocking findings fixed in that cycle. Code review caught a service crash on a deeply nested JSON body at stage 4, fixed in a new commit and reviewed again. Every commit carries its seat's name, except one merge commit whose email the manager misspelled and reported itself. `harness check`: gates 1 and 2 pass. `harness usage` with the result repository as its workspace counted one of the three Claude seats, because session logs written on Windows name Windows paths | `harness usage` runs on the seats' parent folder, leaves out every session that is not a seat of the room with `--exclude`, and runs right after the closing report, before any seat session is reused |
 | Submitted run | TODO | TODO |
 
 ### Rehearsal cost
@@ -85,6 +85,16 @@ The Claude seats run on a Claude Pro subscription, with usage credits as the fal
 | Plan Author | Claude Sonnet | ~$0.72 (API-equivalent, Claude Pro) |
 | Delivery Manager | Claude Sonnet | ~$0.65 (API-equivalent, Claude Pro) |
 | Plan Reviewer + Code Reviewer | DeepSeek V4 Pro 0813 | $0.69 (OpenRouter, billed) |
+
+### Toy run cost
+
+| Seat | Model | Output tokens | Cost |
+|---|---|---|---|
+| Delivery Manager + Plan Author | claude-sonnet-5-5 | 124,813 | $5.62 (API-equivalent, Claude Pro) |
+| Code Author | claude-opus-5-5 | 98,467 | $7.87 (API-equivalent, Claude Pro) |
+| Plan Reviewer + Code Reviewer | DeepSeek V4.1 Flash 1017 | 254,612 | $0.35 (OpenRouter, billed) |
+
+Cache reads are the largest item, about $7.6 of the Claude cost: every step of a long session reads its whole context again.
 
 ## What we reused
 
@@ -105,4 +115,4 @@ The Claude seats run on a Claude Pro subscription, with usage credits as the fal
    ```
 
    The parts are separated with `;`, not `&&`: in our test a Claude Code seat received `&&` from a Band message as `&amp;&amp;`.
-6. After the closing report: download the room (Download full session) as `room.json`, run `python -m harness usage <WORKSPACE> --out usage.json` (leave out setup sessions with `--exclude`), read both for secrets, run `harness check`, and push.
+6. After the closing report: download the room (Download full session) as `room.json`, run `python -m harness usage <WORKSPACE> --out usage.json`, where `<WORKSPACE>` is the seats' parent folder (on Windows, its WSL path) and every session that is not a seat of the room is left out with `--exclude`, read both for secrets, run `harness check`, and push.
