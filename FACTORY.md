@@ -22,9 +22,10 @@ Each author is reviewed by a different model family, so a blind spot of one mode
 |---|---|---|
 | Where | This Device | This Device (OpenCode cannot run in a Docker Sandbox) |
 | Working directory | absolute path of the result repository | same |
-| Permissions | a Permission mode that never prompts (TODO: Auto or Don't ask, confirmed on the toy track) | Approval policy: Allow automatically |
-| Customizations | Claude customizations: minimal (credentials only); no global CLAUDE.md, no skills, empty memory | no global AGENTS.md, empty memory |
-| Idle timeout | not applicable | TODO: Settings → Owned Runtimes (default 600 s; the seat restarts on its next message and reads its context from the room) |
+| Permissions | Permission mode: Auto (Runtime → Tool approvals) | Approval policy: Allow automatically |
+| Customizations | Claude customizations: Use my Claude setup, with `~/.claude` emptied of everything that instructs a seat: no global CLAUDE.md, no skills, no custom commands, no MCP servers, no plugins except Band's own `band-peer`, no default model, memory moved out. Minimal credentials-only mode was not used: it runs Claude Code in bare mode, which accepts only an API key, and our Claude seats sign in with a Claude Pro subscription | no global AGENTS.md, no `opencode.jsonc`, empty memory |
+| Idle timeout | not applicable | 3600 s (Settings → Runtime → Stop idle agents after; default 600 s). One harness run can take up to an hour, and a stopped seat restarts on its next message and reads its context from the room |
+| Approvals and questions (Settings → Runtime, all seats) | Human approval wait: Deny after 5 minutes; Question timeout: 300 s. A permission ask or a question to the human that slips through is refused on its own, so the run never waits for a person | same |
 | Git identity | `user.name` / `user.email` set per seat, so each commit shows which seat made it | same |
 
 Only these five seats are in the room.
@@ -97,5 +98,11 @@ The Claude seats run on a Claude Pro subscription, with usage credits as the fal
 2. Clone the kickoff repository and create an empty result repository with a `main` branch; protect it against force pushes and branch deletion.
 3. Create the five seats with the names, models, effort and settings in the tables above, and paste each file from `mandates/` as that seat's instructions.
 4. Add all five seats to one new room and start a screen recording.
-5. Send the Delivery Manager one task: the absolute paths of the workspace, the kickoff checkout and the result repository, the track, the spec files in order, and how to run the harness (TODO: the exact command the Windows seats use to reach the harness in WSL).
+5. Send the Delivery Manager one task: the absolute paths of the workspace, the kickoff checkout and the result repository, the track, the spec files in order, and how to run the harness. On Windows every seat, Claude Code and OpenCode alike, reaches the harness in WSL with one command, for example:
+
+   ```
+   wsl.exe -d Ubuntu -- bash -lc "cd /mnt/c/Users/ANI/Desktop/CLONE/starfield-buildathon-2026; . .venv/bin/activate; python -m harness check --track exposure /mnt/c/Users/ANI/projects/buaild-it"
+   ```
+
+   The parts are separated with `;`, not `&&`: in our test a Claude Code seat received `&&` from a Band message as `&amp;&amp;`.
 6. After the closing report: download the room (Download full session) as `room.json`, run `python -m harness usage <WORKSPACE> --out usage.json` (leave out setup sessions with `--exclude`), read both for secrets, run `harness check`, and push.

@@ -142,6 +142,7 @@ This section is shared by the four that do the work — the planner, the plan re
 - **A tree that is not this ticket's is not yours at all**, even a checkout of the same repository — another team may be running in it, and agents leave nothing in a directory listing.
 - Do not write in a directory nobody named in your brief. Do not rebase, merge, retarget or delete a branch you did not cut.
 - **[Factory addition] Committed history is never rewritten, on any branch, including one you cut.** No amending, rebasing, squashing or force-pushing. A mistake is corrected with a new commit on top.
+- **[Factory addition] Every commit you make, a merge commit included, carries this seat's own identity**, so the history shows which seat did the work: `git -c user.name="Plan Reviewer" -c user.email="plan-reviewer@buaild-it.invalid" commit ...` (the same two `-c` options before `merge`). Never commit under another seat's name or a person's.
 - **[Factory addition] A branch that holds commits is never deleted**, locally or on the remote, including one you cut. Its commits are the record of who did the work.
 - **The integration branch counts** — main, or whatever this repository integrates onto. [Factory addition] Merging onto it is the manager's, and only once the implementation review has agreed and the manager's gate holds. Read what you need from any tree; send anything you believe is wrong there to the manager.
 
