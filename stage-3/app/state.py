@@ -1,17 +1,26 @@
-"""The service's state and its operations (spec §1, §3, §5–§11), in memory, without I/O.
+"""The service's state and its operations (spec §1, §3, §5–§11; stage 2; stage 3), in
+memory, without I/O.
 
 Every operation checks the state it needs before it changes anything: a `Refusal` leaves
 the state as it was. Operations take bodies that `validate` has already accepted.
+
+History (stage 3, reading the past): accepted requests come in non-decreasing `day` order,
+so the fleet at the end of day D is what the requests with `day <= D` made. Each deployment
+keeps its settings and its scans as day-ordered lists, and each exposure the days it opened
+and closed; a read of day D bisects them.
 """
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 
 from . import versions
 from .catalog import Package
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))       # spec §9: severity floor, days to fix
 EXPLOITED, OVERDUE = 10, 5                             # spec §11
+BEFORE = -1                                            # the day of what the reset set up
+CACHED_DAYS = 4                                        # past days whose exposure lists are kept
 
 
 class Refusal(Exception):
@@ -27,20 +36,44 @@ def fix_by(opened_day: int, severity: int) -> int:
     return opened_day + next(days for floor, days in BANDS if severity >= floor)
 
 
-class Deployment:  # pylint: disable=too-few-public-methods
-    """A deployment as reset, changed and scanned."""
+def inside(version: tuple, low: tuple | None, high: tuple | None) -> bool:
+    """Whether version key `version` lies in the range [low, high) (spec §3)."""
+    return (low is None or version >= low) and (high is None or version < high)
+
+
+class Snapshot:  # pylint: disable=too-few-public-methods
+    """What one scan reported a deployment runs: (ecosystem, package) -> (text as the scan
+    wrote it, version key). Never changed once made; `via` is worked out once."""
+
+    def __init__(self, running: dict):
+        self.running = running
+        self.via: dict[tuple, list[str]] | None = None
+        self.holders: dict[tuple, list[tuple]] | None = None   # package -> what requires it
+
+
+class Deployment:  # pylint: disable=too-many-instance-attributes
+    """A deployment as reset, changed and scanned, and its history."""
 
     def __init__(self, row: dict):
         self.deployment_id = row["deployment_id"]
         self.team_id = row["team_id"]
         self.criticality = row["criticality"]
         self.windows = list(row["windows"])
-        # (ecosystem, package) -> (version text as the latest scan wrote it, version key)
-        self.running: dict[tuple[str, str], tuple[str, tuple]] = {}
+        self.snapshot = Snapshot({})
         self.last_scan_day: int | None = None
         self.exposures: dict[str, int] = {}            # advisory id -> opened day
         self.freezes: list[tuple[int, int]] = []       # (from, until), stage 2
         self._order: list[str] | None = None
+        # history (stage 3): days, and what each request left
+        self.setting_days, self.settings = [BEFORE], [(self.criticality, list(self.windows))]
+        self.scan_days, self.scans = [BEFORE], [self.snapshot]
+        self.intervals: dict[str, list[int]] = {}      # advisory -> [opened, closed, opened, ...]
+        self._ever: list[str] | None = None
+
+    @property
+    def running(self) -> dict:
+        """(ecosystem, package) -> (text as the latest scan wrote it, version key)."""
+        return self.snapshot.running
 
     def windowed(self, day: int) -> bool:
         """Spec §3: whether `day` is in the deployment's windows."""
@@ -56,23 +89,70 @@ class Deployment:  # pylint: disable=too-few-public-methods
             self._order = sorted(self.exposures)
         return self._order
 
+    def ever(self) -> list[str]:
+        """The advisory ids of every exposure the deployment ever had, in order."""
+        if self._ever is None:
+            self._ever = sorted(self.intervals)
+        return self._ever
+
     def open(self, advisory_id: str, day: int) -> None:
         """Open an exposure."""
         self.exposures[advisory_id] = day
         self._order = None
+        if advisory_id not in self.intervals:
+            self._ever = None
+        self.intervals.setdefault(advisory_id, []).append(day)
 
-    def close(self, advisory_id: str) -> None:
+    def close(self, advisory_id: str, day: int) -> None:
         """Close an exposure."""
         del self.exposures[advisory_id]
         self._order = None
+        self.intervals[advisory_id].append(day)
 
-    def record(self) -> dict:
-        """`GET /deployments/{id}`'s record (spec §8)."""
+    def scanned(self, running: dict, day: int) -> None:
+        """A scan: what runs from `day` on."""
+        self.snapshot = Snapshot(running)
+        self.last_scan_day = day
+        self.scan_days.append(day)
+        self.scans.append(self.snapshot)
+
+    def changed(self, day: int) -> None:
+        """A change of criticality or windows on `day`, after it is made."""
+        self.setting_days.append(day)
+        self.settings.append((self.criticality, list(self.windows)))
+
+    def opened_at(self, advisory_id: str, day: int) -> int | None:
+        """The opened day of the exposure open at the end of `day`, or None."""
+        found = self.intervals.get(advisory_id)
+        if not found:
+            return None
+        opens = found[0::2]
+        last = bisect.bisect_right(opens, day) - 1
+        if last < 0:
+            return None
+        closed = 2 * last + 1
+        return opens[last] if closed >= len(found) or found[closed] > day else None
+
+    def at(self, day: int) -> tuple[int, list[int], Snapshot, int | None]:
+        """(criticality, windows, scan snapshot, last scan day) at the end of `day`."""
+        criticality, windows = self.settings[bisect.bisect_right(self.setting_days, day) - 1]
+        index = bisect.bisect_right(self.scan_days, day) - 1
+        scanned = self.scan_days[index]
+        return criticality, windows, self.scans[index], None if scanned == BEFORE else scanned
+
+    def record(self, day: int | None = None) -> dict:
+        """`GET /deployments/{id}`'s record (spec §8), at the end of `day` when given."""
+        if day is None:
+            criticality, windows, snapshot, scanned = (self.criticality, self.windows,
+                                                       self.snapshot, self.last_scan_day)
+        else:
+            criticality, windows, snapshot, scanned = self.at(day)
+        running = snapshot.running
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
-                "criticality": self.criticality, "windows": list(self.windows),
-                "packages": [{"ecosystem": e, "package": p, "version": self.running[e, p][0]}
-                             for e, p in sorted(self.running)],
-                "last_scan_day": self.last_scan_day}
+                "criticality": criticality, "windows": list(windows),
+                "packages": [{"ecosystem": e, "package": p, "version": running[e, p][0]}
+                             for e, p in sorted(running)],
+                "last_scan_day": scanned}
 
 
 class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
@@ -91,6 +171,10 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
         self.bit = bit
         self.days = fix_by(0, self.severity)            # from opening to the fix-by day
 
+    def flagged(self, day: int) -> bool:
+        """Whether the advisory had an exploited day by the end of `day`."""
+        return self.exploited_day is not None and self.exploited_day <= day
+
     def record(self) -> dict:
         """The advisory as the API shows it (spec §7)."""
         return {"advisory_id": self.advisory_id, "ecosystem": self.ecosystem,
@@ -100,12 +184,13 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
                 "exploited_day": self.exploited_day}
 
 
-class State:  # pylint: disable=too-many-instance-attributes
+class State:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """Everything the service knows, rebuilt from a reset body and the requests after it."""
 
     def __init__(self, base: dict | None = None):
         base = base or {"teams": [], "deployments": []}
         self.day = 0                                     # the highest accepted day
+        self.floor = 0                                   # the first day `as_of` may read
         self.callers: dict[str, str] = {}               # token -> caller
         self.tokens: dict[str, str] = {}                # caller -> its token
         self.held: set[str] = set()                     # every token ever held
@@ -126,6 +211,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plans: dict[int, dict] = {}
         # (caller kind, key) -> (path, canonical body, status, response): spec §12
         self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
+        self._days: OrderedDict[int, list] = OrderedDict()   # past day -> its open exposures
 
     # ---- callers (spec §5) ---------------------------------------------------------------
 
@@ -164,15 +250,21 @@ class State:  # pylint: disable=too-many-instance-attributes
         return found
 
     def release(self, body: dict) -> dict:
-        """`POST /releases`: a version written another way is the same release."""
+        """`POST /releases`: a version written another way is the same release. What it
+        requires (stage 3) is kept with it, as published."""
         kind = body.get("ecosystem", "plain")
         version = versions.key(kind, body["version"])
         known = self.packages.get((kind, body["package"]))
         if known is not None and version in known.released:
             raise Refusal(409, "already_released", "that version is already released")
-        self.package((kind, body["package"])).add_release(version, body["version"])
+        shown = [{"package": r["package"], "range": {"introduced": r["range"]["introduced"],
+                                                     "fixed": r["range"]["fixed"]}}
+                 for r in body.get("requires", ())]
+        needs = tuple(((kind, r["package"]), bound(kind, r["range"]["introduced"]),
+                       bound(kind, r["range"]["fixed"])) for r in shown)
+        self.package((kind, body["package"])).add_release(version, body["version"], needs)
         return {"release": {"ecosystem": kind, "package": body["package"],
-                            "version": body["version"], "day": body["day"]}}
+                            "version": body["version"], "day": body["day"], "requires": shown}}
 
     def released(self, body: dict) -> tuple[Package, tuple]:
         """The package and version key of the released version a body names, or
@@ -183,6 +275,11 @@ class State:  # pylint: disable=too-many-instance-attributes
         if known is None or version not in known.released:
             raise Refusal(409, "unknown_release", "that package and version are not released")
         return known, version
+
+    def needs(self, key: tuple[str, str], version: tuple) -> tuple:
+        """What the release `version` of package `key` requires: ((dependency key, low,
+        high), ...)."""
+        return self.packages[key].requires.get(version, ())
 
     def yank(self, body: dict) -> dict:
         """`POST /yanks` (stage 2): the release stays released; no plan moves to it."""
@@ -200,9 +297,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             raise Refusal(409, "already_exists", "that advisory is already published")
         kind = body.get("ecosystem", "plain")
         package = self.package((kind, body["package"]))
-        ranges = [(None if r["introduced"] is None else versions.key(kind, r["introduced"]),
-                   None if r["fixed"] is None else versions.key(kind, r["fixed"]))
-                  for r in body["ranges"]]
+        ranges = [(bound(kind, r["introduced"]), bound(kind, r["fixed"])) for r in body["ranges"]]
         bit = package.add_advisory(body["advisory_id"], ranges)
         advisory = self.advisories[body["advisory_id"]] = Advisory(body, bit)
         for deployment_id in sorted(self.runs.get(advisory.key, ())):
@@ -233,13 +328,12 @@ class State:  # pylint: disable=too-many-instance-attributes
             self.runs[key].discard(deployment_id)
         for key in running:
             self.runs.setdefault(key, set()).add(deployment_id)
-        deployment.running = running
-        deployment.last_scan_day = body["day"]
+        deployment.scanned(running, body["day"])
         holding = set()
         for key, (_, version) in running.items():
             holding.update(self.packages[key].holding(version))
         for advisory_id in [a for a in deployment.exposures if a not in holding]:
-            deployment.close(advisory_id)
+            deployment.close(advisory_id, body["day"])
         for advisory_id in sorted(holding):
             if advisory_id not in deployment.exposures:
                 deployment.open(advisory_id, body["day"])
@@ -252,6 +346,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             deployment.criticality = body["criticality"]
         if "windows" in body:
             deployment.windows = list(body["windows"])
+        deployment.changed(body["day"])
         return {"deployment": deployment.record()}
 
     def freeze(self, caller: str, body: dict) -> dict:
@@ -278,23 +373,66 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.plans[body["day"]] = plan
         return {"plan": plan}
 
-    # ---- reads (spec §9, §11) ------------------------------------------------------------
+    # ---- top-level packages (stage 3) ----------------------------------------------------
+
+    def via(self, snapshot: Snapshot) -> dict[tuple, list[str]]:
+        """For each package of `snapshot`, the names of the top-level packages that reach it
+        by requirements between packages it runs (whether the ranges hold or not)."""
+        if snapshot.via is None:
+            running = snapshot.running
+            edges = {key: [dep for dep, _, _ in self.needs(key, version) if dep in running]
+                     for key, (_, version) in running.items()}
+            required = {dep for found in edges.values() for dep in found}
+            reached: dict[tuple, set] = {key: set() for key in running}
+            for top in sorted(set(running) - required):
+                seen, stack = set(), [top]
+                while stack:
+                    key = stack.pop()
+                    if key not in seen:
+                        seen.add(key)
+                        reached[key].add(top[1])
+                        stack.extend(edges[key])
+            snapshot.via = {key: sorted(names) for key, names in reached.items()}
+        return snapshot.via
+
+    def holders(self, snapshot: Snapshot) -> dict[tuple, list[tuple]]:
+        """For each package of `snapshot`, the packages it runs whose release requires it."""
+        if snapshot.holders is None:
+            found: dict[tuple, list[tuple]] = {}
+            for key, (_, version) in sorted(snapshot.running.items()):
+                for dep, _, _ in self.needs(key, version):
+                    if dep in snapshot.running:
+                        found.setdefault(dep, []).append(key)
+            snapshot.holders = found
+        return snapshot.holders
+
+    # ---- reads (spec §9, §11; stage 3 as_of) ---------------------------------------------
 
     def exposure(self, deployment: Deployment, advisory_id: str) -> dict:
-        """One exposure record (spec §9)."""
+        """One exposure record (spec §9) as it is now."""
         advisory = self.advisories[advisory_id]
         opened = deployment.exposures[advisory_id]
-        due = opened + advisory.days
-        return {"deployment_id": deployment.deployment_id, "advisory_id": advisory_id,
-                "ecosystem": advisory.ecosystem, "package": advisory.package,
-                "version": deployment.running[advisory.key][0],
-                "opened_day": opened, "fix_by": due,
-                "exploited": advisory.exploited_day is not None, "overdue": self.day > due}
+        return self.row(deployment, advisory, opened, deployment.snapshot, self.day)
 
-    def list_exposures(self, deployment_ids: list[str], limit: int,
-                       after: tuple[str, str] | None, kind: str | None = None) -> dict:
+    def row(self, deployment: Deployment, advisory: Advisory, opened: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+            snapshot: Snapshot, day: int) -> dict:
+        """An exposure record as it stood at the end of `day`."""
+        due = opened + advisory.days
+        return {"deployment_id": deployment.deployment_id, "advisory_id": advisory.advisory_id,
+                "ecosystem": advisory.ecosystem, "package": advisory.package,
+                "version": snapshot.running[advisory.key][0],
+                "via": self.via(snapshot)[advisory.key],
+                "opened_day": opened, "fix_by": due,
+                "exploited": advisory.flagged(day), "overdue": day > due}
+
+    def list_exposures(self, deployment_ids: list[str], limit: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                       after: tuple[str, str] | None, kind: str | None = None,
+                       day: int | None = None) -> dict:
         """A page of open exposures of `deployment_ids` (sorted), in order (spec §9); only
-        those of ecosystem `kind` when it is given (stage 2)."""
+        those of ecosystem `kind` when it is given (stage 2); at the end of `day` when it is
+        given and before the highest accepted day (stage 3)."""
+        if day is not None and day < self.day:
+            return self.past_page(deployment_ids, limit, after, kind, day)
         rows: list[dict] = []
         start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
         for deployment_id in deployment_ids[start:]:
@@ -311,30 +449,77 @@ class State:  # pylint: disable=too-many-instance-attributes
                 rows.append(self.exposure(deployment, advisory_id))
         return {"exposures": rows, "has_more": False}
 
+    def open_at(self, day: int) -> list:
+        """(deployment_id, advisory_id, opened day) of every exposure open at the end of a
+        past `day`, in order. A past day can no longer change, so a few are kept."""
+        found = self._days.get(day)
+        if found is None:
+            found = []
+            for deployment_id in self.order:
+                deployment = self.deployments[deployment_id]
+                for advisory_id in deployment.ever():
+                    opened = deployment.opened_at(advisory_id, day)
+                    if opened is not None:
+                        found.append((deployment_id, advisory_id, opened))
+            self._days[day] = found
+            if len(self._days) > CACHED_DAYS:
+                self._days.popitem(last=False)
+        else:
+            self._days.move_to_end(day)
+        return found
+
+    def past_page(self, deployment_ids: list[str], limit: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                  after: tuple[str, str] | None, kind: str | None, day: int) -> dict:
+        """A page of the exposures open at the end of a past `day`."""
+        found = self.open_at(day)
+        wanted = set(deployment_ids) if len(deployment_ids) != len(self.order) else None
+        start = 0 if after is None else bisect.bisect_right(found, (after[0], after[1], float("inf")))
+        rows: list[dict] = []
+        for deployment_id, advisory_id, opened in found[start:]:
+            if wanted is not None and deployment_id not in wanted:
+                continue
+            advisory = self.advisories[advisory_id]
+            if kind is not None and advisory.ecosystem != kind:
+                continue
+            if len(rows) == limit:
+                return {"exposures": rows, "has_more": True}
+            deployment = self.deployments[deployment_id]
+            rows.append(self.row(deployment, advisory, opened, deployment.at(day)[2], day))
+        return {"exposures": rows, "has_more": False}
+
     def weight(self, deployment: Deployment, advisory_id: str, day: int) -> int:
         """An open exposure's weight on `day` (spec §11), with the current criticality."""
         advisory = self.advisories[advisory_id]
-        exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
         late = day > deployment.exposures[advisory_id] + advisory.days
-        return (deployment.criticality * advisory.severity * (EXPLOITED if exploited else 1)
-                * (OVERDUE if late else 1))
+        return (deployment.criticality * advisory.severity
+                * (EXPLOITED if advisory.flagged(day) else 1) * (OVERDUE if late else 1))
 
-    def summary(self) -> dict:
-        """`GET /summary` (spec §11), as of the highest accepted day."""
-        day, count, overdue, exploited, risk = self.day, 0, 0, 0, 0
+    def summary(self, day: int | None = None) -> dict:
+        """`GET /summary` (spec §11), as of the highest accepted day, or as of the end of a
+        past `day` (stage 3)."""
+        if day is None or day >= self.day:
+            day = self.day if day is None else day
+            pairs = ((d, a, opened) for d in self.order
+                     for a, opened in self.deployments[d].exposures.items())
+            criticality = {d: self.deployments[d].criticality for d in self.order}
+        else:
+            pairs = self.open_at(day)
+            criticality = {d: self.deployments[d].at(day)[0] for d in self.order}
+        count, overdue, exploited, risk = 0, 0, 0, 0
         advisories = self.advisories
-        for deployment in self.deployments.values():
-            weight = 0
-            for advisory_id, opened in deployment.exposures.items():
-                advisory = advisories[advisory_id]
-                late = day > opened + advisory.days
-                flagged = advisory.exploited_day is not None
-                overdue += late
-                exploited += flagged
-                weight += (advisory.severity
-                           * (EXPLOITED if flagged and advisory.exploited_day <= day else 1)
-                           * (OVERDUE if late else 1))
-            count += len(deployment.exposures)
-            risk += deployment.criticality * weight
+        for deployment_id, advisory_id, opened in pairs:
+            advisory = advisories[advisory_id]
+            late = day > opened + advisory.days
+            flagged = advisory.flagged(day)
+            count += 1
+            overdue += late
+            exploited += flagged
+            risk += (criticality[deployment_id] * advisory.severity
+                     * (EXPLOITED if flagged else 1) * (OVERDUE if late else 1))
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
+
+
+def bound(kind: str, text) -> tuple | None:
+    """A range bound's version key, or None for an open bound."""
+    return None if text is None else versions.key(kind, text)

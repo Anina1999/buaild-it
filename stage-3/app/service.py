@@ -1,5 +1,5 @@
 """The service without sockets: `App.handle(method, target, headers, body)` answers one
-request (spec §4–§13, stage 2).
+request (spec §4–§13, stages 2 and 3).
 
 Every request runs under one lock. A request is checked in the order of spec §4: the
 token, what the caller may do, the ids in the path, the body, a repeated key, `stale_time`,
@@ -25,8 +25,9 @@ from .state import Refusal, State
 from .store import Log
 from .validate import Invalid
 
-FORMAT = "exposure-state/2"
-FORMATS = ("exposure-state/1", FORMAT)      # stage 2 takes over a stage-1 export
+FORMAT = "exposure-state/3"
+FORMATS = ("exposure-state/1", "exposure-state/2", FORMAT)   # takeovers of earlier stages
+FLOOR = '{"floor":'                         # the log record of a takeover's first readable day
 ID = object()          # a path segment that is an id
 JSON, HTML = "application/json", "text/html; charset=utf-8"
 DASHBOARD = (pathlib.Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8")
@@ -103,18 +104,19 @@ def kind(caller: str) -> str:
 
 
 def plainless(value):
-    """`value` without its `"ecosystem": "plain"` members, at every depth."""
+    """`value` without its `"ecosystem": "plain"` and `"requires": []` members, at every
+    depth: an earlier stage never wrote them."""
     if isinstance(value, dict):
         return {k: plainless(v) for k, v in value.items()
-                if not (k == "ecosystem" and v == "plain")}
+                if not (k == "ecosystem" and v == "plain") and not (k == "requires" and v == [])}
     if isinstance(value, list):
         return [plainless(v) for v in value]
     return value
 
 
 def projection(status: int, text: str):
-    """What replaying a record must give back: the status and the body without plain
-    ecosystems (a stage-1 service never wrote them), and of an error only its code."""
+    """What replaying a record must give back: the status and the body without what an
+    earlier stage never wrote (`plainless`), and of an error only its code."""
     body = json.loads(text)
     if status >= 400:
         return status, body["error"]["code"]
@@ -130,8 +132,11 @@ class App:
         self.log = Log(directory)
         records = [r.decode() for r in self.log.load()]
         self.base: str | None = records[0] if records else None
+        self.floor = 0
+        if len(records) > 1 and records[1].startswith(FLOOR):
+            self.floor = json.loads(records.pop(1))["floor"]
         self.records: list[str] = records[1:]
-        self.state = self.replay(self.base, self.records)
+        self.state = self.replay(self.base, self.records, self.floor)
 
     # ---- the entry point -----------------------------------------------------------------
 
@@ -208,12 +213,14 @@ class App:
             self.records.append(record)
         return status, text
 
-    def replay(self, base: str | None, records: list[str]) -> State:
+    def replay(self, base: str | None, records: list[str], floor: int | None) -> State:
         """The state `base` and `records` make; `ReplayError` (or `Invalid`) when a record
-        does not give back its own response."""
+        does not give back its own response. Its `as_of` floor is `floor`, or, for a
+        takeover of an earlier stage (None), the highest day the records accepted."""
         state = State(validate.reset_body(json.loads(base)) if base is not None else None)
         for text in records:
             redo(state, validate.parse_json(text.encode()))
+        state.floor = state.day if floor is None else floor
         return state
 
     # ---- /_test/ (spec §4, §13) ----------------------------------------------------------
@@ -225,35 +232,45 @@ class App:
         try:
             if name == "reset":
                 base = canon(validate.reset_body(validate.parse_json(body)))
-                state, records = self.replay(base, []), []
+                state, records = self.replay(base, [], 0), []
             else:
-                base, records = self.imported(validate.parse_json(body))
-                state = self.replay(base, records)
+                base, records, floor = self.imported(validate.parse_json(body))
+                state = self.replay(base, records, floor)
         except Exception as problem:  # pylint: disable=broad-exception-caught  # spec §13: anything else is 422
             return error(422, "validation_failed", f"{type(problem).__name__}: {problem}"[:300])
-        self.log.replace([r.encode() for r in ([base] if base is not None else []) + records])
-        self.state, self.base, self.records = state, base, records
+        kept = ([base] if base is not None else []) + \
+            ([canon({"floor": state.floor})] if state.floor else []) + records
+        self.log.replace([r.encode() for r in kept])
+        self.state, self.base, self.records, self.floor = state, base, records, state.floor
         return 204, ""
 
     def export(self) -> str:
         """The state as a document `POST /_test/import` takes."""
-        return (f'{{"format":"{FORMAT}","base":{self.base or "null"},'
+        return (f'{{"format":"{FORMAT}","base":{self.base or "null"},"floor":{self.floor},'
                 f'"records":[{",".join(self.records)}],'
-                f'"digest":"{digest(self.base, self.records)}"}}')
+                f'"digest":"{digest(self.base, self.records, self.floor)}"}}')
 
     @staticmethod
-    def imported(document) -> tuple[str | None, list[str]]:
-        """The base and records of an exported document; `Invalid` for anything else."""
-        validate.obj(document, ("format", "base", "records", "digest"), what="document")
+    def imported(document) -> tuple[str | None, list[str], int | None]:
+        """The base, records and floor of an exported document (the floor None for an
+        earlier stage's, which takes the highest day it accepted); `Invalid` for anything
+        else."""
+        validate.obj(document, ("format", "base", "records", "digest"), ("floor",),
+                     what="document")
         if document["format"] not in FORMATS or not isinstance(document["records"], list):
             raise Invalid("not a document this service exported")
+        floor = None
+        if document["format"] == FORMAT:
+            floor = validate.integer(document.get("floor"), 0, None, "floor")
+        elif "floor" in document:
+            raise Invalid("an earlier stage's document has no floor")
         base = None if document["base"] is None else canon(document["base"])
         records = [canon(r) for r in document["records"]]
         if base is None and records:
             raise Invalid("records without a reset")
-        if document["digest"] != digest(base, records):
+        if document["digest"] != digest(base, records, floor):
             raise Invalid("the document's digest does not match")
-        return base, records
+        return base, records, floor
 
 
 def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: dict) -> str:
@@ -275,20 +292,32 @@ def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: di
 
 def read(state: State, name: str, ids: list[str], caller: str, params: dict) -> dict:
     """A GET's answer; `Invalid` for a bad query."""
-    if name == "deployment":
-        return {"deployment": state.deployments[ids[0]].record()}
     if name == "advisory":
         return {"advisory": state.advisories[ids[0]].record()}
+    if name == "deployment":
+        day = past(state, params)
+        return {"deployment": state.deployments[ids[0]].record(
+            None if day is None or day >= state.day else day)}
     if name == "summary":
-        return state.summary()
+        return state.summary(past(state, params))
     limit, after, ecosystem = validate.exposure_query(params)
+    day = past(state, params)
     if "deployment_id" in params:
         scope = params["deployment_id"]
     elif kind(caller) == "team":
         scope = state.by_team[caller.split(":", 1)[1]]
     else:
         scope = state.order
-    return state.list_exposures(scope, limit, after, ecosystem)
+    return state.list_exposures(scope, limit, after, ecosystem, day)
+
+
+def past(state: State, params: dict) -> int | None:
+    """The day an `as_of` names (stage 3): from the takeover's floor to the highest accepted
+    day, else `Invalid`; None without `as_of`."""
+    day = validate.as_of(params)
+    if day is not None and not state.floor <= day <= state.day:
+        raise Invalid("as_of must be a day from the first readable day to the highest accepted day")
+    return day
 
 
 def execute(state: State, who: str, key: str, path: str, name: str, ids: list[str],  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -375,10 +404,12 @@ def redo(state: State, record) -> None:
     state.keys[(who, key)] = (*stored[:3], response)
 
 
-def digest(base: str | None, records: list[str]) -> str:
-    """A checksum over a document's base and records."""
+def digest(base: str | None, records: list[str], floor: int | None = None) -> str:
+    """A checksum over a document's base, records and, from stage 3 on, floor."""
     hashed = hashlib.sha256((base or "null").encode())
     for record in records:
         hashed.update(b"\n")
         hashed.update(record.encode())
+    if floor is not None:
+        hashed.update(f"\nfloor {floor}".encode())
     return hashed.hexdigest()

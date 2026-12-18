@@ -191,17 +191,41 @@ def token_body(body) -> dict:
 
 
 def release_body(body) -> dict:
-    """`POST /releases` (spec §6, stage 2)."""
+    """`POST /releases` (spec §6, stage 2, stage 3 Requirements)."""
+    obj(body, ("package", "version", "day"), ("ecosystem", "requires"))
+    kind = ecosystem(body)
+    package(body["package"])
+    version(body["version"], kind)
+    day(body["day"])
+    if "requires" in body:
+        requires(body["requires"], kind, body["package"])
+    return body
+
+
+def requires(value, kind: str, own: str) -> None:
+    """Up to 10 requirements, each naming another package of ecosystem `kind`, once, and a
+    range of its versions (stage 3)."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise Invalid("requires must be a list of at most 10 requirements")
+    named = set()
+    for entry in value:
+        obj(entry, ("package", "range"), what="a requirement")
+        name = package(entry["package"])
+        if name == own:
+            raise Invalid("a release cannot require its own package")
+        if name in named:
+            raise Invalid("a requirement names a package twice")
+        named.add(name)
+        ranges([entry["range"]], kind)
+
+
+def yank_body(body) -> dict:
+    """`POST /yanks` (spec stage 2, Yanked releases)."""
     obj(body, ("package", "version", "day"), ("ecosystem",))
     package(body["package"])
     version(body["version"], ecosystem(body))
     day(body["day"])
     return body
-
-
-def yank_body(body) -> dict:
-    """`POST /yanks` (spec stage 2, Yanked releases): shaped as a release."""
-    return release_body(body)
 
 
 def freeze_body(body) -> dict:
@@ -294,7 +318,7 @@ def plan_body(body) -> dict:
 def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | None, str | None]:
     """`GET /exposures`'s `limit`, `after` (spec §9) and `ecosystem` (stage 2).
     `deployment_id` is checked as an id of the path, before this."""
-    for name in ("limit", "after", "deployment_id", "ecosystem"):
+    for name in ("limit", "after", "deployment_id", "ecosystem", "as_of"):
         if len(query.get(name, ())) > 1:
             raise Invalid(f"{name} given twice")
     limit = 100
@@ -313,3 +337,14 @@ def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | 
     if kind is not None and kind not in versions.ECOSYSTEMS:
         raise Invalid("ecosystem is not one of plain, wren, heron, crane")
     return limit, after, kind
+
+
+def as_of(query: dict[str, list[str]]) -> int | None:
+    """The `as_of` query parameter (stage 3): a day written as digits, given once, or None.
+    Its bounds (the highest accepted day, the floor of a takeover) are the state's."""
+    given = query.get("as_of")
+    if given is None:
+        return None
+    if len(given) != 1 or not given[0].isascii() or not given[0].isdigit() or len(given[0]) > 9:
+        raise Invalid("as_of must be a day")
+    return int(given[0])

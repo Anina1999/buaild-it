@@ -1,15 +1,17 @@
-"""Which upgrades go on a day's plan (spec §1 rules 3 and 4, §10, §14; stage 2 "Plans").
+"""Which upgrades go on a day's plan (spec §1 rules 3 and 4, §10, §14; stage 2 "Plans";
+stage 3 "Plans").
 
 A group is a deployment windowed and not frozen on the plan's day, and a package it runs on
 which it has an open exposure that some live (not yanked) newer release would close. Rule 3
-allows one upgrade per group. Slots are counted as stage 2 says: a `plain` upgrade takes a
-slot of its own; the upgrades of one other package to one version share a slot. Rule 4 asks
-that a plan using fewer than `slots` slots leaves no group out.
+allows one upgrade per deployment and package, and (stage 3) a deployment's upgrades must
+leave every requirement on or of a moved package holding (`bundles`). Slots are counted as
+stage 2 says: a `plain` upgrade takes a slot of its own; the upgrades of one other package
+to one version share a slot. Rule 4: a plan using fewer than `slots` slots leaves no group
+that a set of its deployment's upgrades, allowed together, would close.
 
-`baseline` is stage 2's starting policy, read literally; it is the lab's measuring stick.
-`Regret` values each group's closing versions by what leaving it until its next window would
-cost, and fills slots with the most valuable: a plain group, or one package's version with
-every deployment it helps.
+`baseline` is stage 3's starting policy, read literally; it is the lab's measuring stick.
+`Regret` values each group's sets by what leaving it until its next window would cost, and
+takes the most valuable per slot first.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import heapq
 import time
 from dataclasses import dataclass
 
+from .bundles import Moves, broken, complete, fewest
 from .catalog import Package
 from .state import EXPLOITED, OVERDUE, Deployment, State
 
@@ -32,9 +35,9 @@ class Group:
     held: int         # bitmask of the advisories it is exposed to on this package
 
     @property
-    def shared(self) -> bool:
-        """Whether its upgrades share a slot with other deployments' to the same version."""
-        return self.package.ecosystem != "plain"
+    def key(self) -> tuple[str, str]:
+        """The package's (ecosystem, name)."""
+        return self.package.ecosystem, self.package.name
 
 
 def groups(state: State, day: int) -> list[Group]:
@@ -44,35 +47,81 @@ def groups(state: State, day: int) -> list[Group]:
         deployment = state.deployments[deployment_id]
         if not deployment.exposures or not deployment.windowed(day) or deployment.frozen(day):
             continue
-        held: dict[tuple, int] = {}
-        for advisory_id in deployment.exposures:
-            advisory = state.advisories[advisory_id]
-            held[advisory.key] = held.get(advisory.key, 0) | advisory.bit
-        for key in sorted(held):
+        for key, held in sorted(held_masks(state, deployment).items()):
             package = state.packages[key]
             start = package.newer_index(deployment.running[key][1])
-            if held[key] & ~package.suffix_and(start):
-                found.append(Group(deployment, package, start, held[key]))
+            if held & ~package.suffix_and(start):
+                found.append(Group(deployment, package, start, held))
     return found
 
 
-def upgrade(group: Group, text: str) -> dict:
-    """A plan's upgrade (stage 2): the release named as it was released."""
-    return {"deployment_id": group.deployment.deployment_id,
-            "ecosystem": group.package.ecosystem, "package": group.package.name,
-            "version": text}
+def held_masks(state: State, deployment: Deployment) -> dict[tuple, int]:
+    """(ecosystem, package) -> bitmask of the advisories the deployment is exposed to."""
+    held: dict[tuple, int] = {}
+    for advisory_id in deployment.exposures:
+        advisory = state.advisories[advisory_id]
+        held[advisory.key] = held.get(advisory.key, 0) | advisory.bit
+    return held
 
 
-def ordered(upgrades: list[dict]) -> list[dict]:
-    """A plan's upgrades in (deployment, ecosystem, package) order."""
-    return sorted(upgrades, key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
+class Plan:
+    """The upgrades chosen so far and the slots they take."""
+
+    def __init__(self, slots: int):
+        self.slots, self.used = slots, 0
+        self.moves: dict[str, Moves] = {}        # deployment -> its moves
+        self.shared: set[tuple] = set()          # (ecosystem, package, version key) in the plan
+
+    def fixed(self, deployment: Deployment) -> Moves:
+        """The deployment's moves in the plan."""
+        return self.moves.get(deployment.deployment_id, {})
+
+    def cost(self, extra: Moves) -> int:
+        """The slots `extra` would add (stage 2 "Plans")."""
+        added, new = 0, set()
+        for key, (version, _) in extra.items():
+            if key[0] == "plain":
+                added += 1
+            elif (*key, version) not in self.shared and (*key, version) not in new:
+                new.add((*key, version))
+                added += 1
+        return added
+
+    def fits(self, extra: Moves) -> bool:
+        """Whether `extra` keeps the plan within its slots."""
+        return self.used + self.cost(extra) <= self.slots
+
+    def add(self, deployment: Deployment, extra: Moves) -> set[tuple]:
+        """Add `extra` to the deployment's moves; the shared slots it opened."""
+        self.used += self.cost(extra)
+        opened = {(*key, version) for key, (version, _) in extra.items()
+                  if key[0] != "plain"} - self.shared
+        self.shared |= opened
+        self.moves.setdefault(deployment.deployment_id, {}).update(extra)
+        return opened
+
+    def upgrades(self) -> list[dict]:
+        """The plan's upgrades, named as released, in (deployment, ecosystem, package) order."""
+        return [{"deployment_id": deployment_id, "ecosystem": key[0], "package": key[1],
+                 "version": text}
+                for deployment_id in sorted(self.moves)
+                for key, (_, text) in sorted(self.moves[deployment_id].items())]
 
 
-def baseline(state: State, day: int, slots: int) -> list[dict]:
-    """Stage 2's starting policy: open exposures a live newer release would close, heaviest
-    first on `day`, the whole list walked; each adds an upgrade of its deployment and
-    package, unless there is one, to the oldest live newer release outside every range of
-    that advisory that keeps the plan within `slots` slots, or is passed over."""
+def closers(group: Group, bit: int) -> list[tuple]:
+    """(version key, text) of the live releases newer than the running one outside the
+    advisory of `bit`, oldest first."""
+    return [(version, text) for version, text in group.package.live()[group.start:]
+            if not group.package.mask(version) & bit]
+
+
+def baseline(state: State, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals
+    """Stage 3's starting policy. Open exposures a live newer release would close, heaviest
+    first on `day`. A walk adds, for the first exposure whose package the plan does not move
+    yet, an upgrade to the oldest closing release that rule 3 allows to join the plan, and
+    starts again. When a whole walk adds nothing, the first exposure that a set of its
+    deployment's upgrades would close, allowed together, gets such a set with the fewest
+    upgrades, and the walk starts again. It stops when neither adds."""
     listed = []
     for group in groups(state, day):
         closable = group.held & ~group.package.suffix_and(group.start)
@@ -80,173 +129,268 @@ def baseline(state: State, day: int, slots: int) -> list[dict]:
             weight = state.weight(group.deployment, advisory_id, day)
             listed.append((-weight, group.deployment.deployment_id, advisory_id, group))
     listed.sort(key=lambda row: row[:3])
-    chosen: dict[tuple, dict] = {}
-    shared: set[tuple] = set()          # (ecosystem, package, version key) already in the plan
-    used = 0
-    for _, deployment_id, advisory_id, group in listed:
-        pair = (deployment_id, group.package.ecosystem, group.package.name)
-        if pair in chosen:
-            continue
-        bit = state.advisories[advisory_id].bit
-        for key, text in group.package.live()[group.start:]:
-            if group.package.mask(key) & bit:
+    plan = Plan(slots)
+    while True:
+        added = False
+        for _, _, advisory_id, group in listed:
+            fixed = plan.fixed(group.deployment)
+            if group.key in fixed:
                 continue
-            slot = (group.package.ecosystem, group.package.name, key)
-            cost = 0 if group.shared and slot in shared else 1
-            if used + cost <= slots:
-                chosen[pair] = upgrade(group, text)
-                used += cost
-                if group.shared:
-                    shared.add(slot)
+            for move in closers(group, state.advisories[advisory_id].bit):
+                extra = {group.key: move}
+                if plan.fits(extra) and broken(state, group.deployment, {**fixed, **extra}) is None:
+                    plan.add(group.deployment, extra)
+                    added = True
+                    break
+            if added:
                 break
-    return ordered(list(chosen.values()))
+        if added:
+            continue
+        for _, _, advisory_id, group in listed:
+            fixed = plan.fixed(group.deployment)
+            if group.key in fixed:
+                continue
+            sets = [found for move in closers(group, state.advisories[advisory_id].bit)
+                    if (found := fewest(state, group.deployment, fixed, {group.key: move},
+                                        plan.fits)) is not None]
+            if sets:
+                best = min(sets, key=lambda s: (len(s), sorted((k, t) for k, (_, t) in s.items())))
+                plan.add(group.deployment, best)
+                added = True
+                break
+        if not added:
+            return plan.upgrades()
 
 
 @dataclass
 class Regret:  # pylint: disable=too-many-instance-attributes
-    """Value each group's closing versions by the loss the upgrade saves before the
-    deployment's next unfrozen window (plus `slack` days), net of the loss of exposures the
-    version would open. Then take slots best first: a plain group is worth its best
-    version; a version of a shared package is worth the sum of what it saves on every
-    uncovered deployment it helps, and takes all of them in one slot.
+    """Value each group's sets by the loss they save before the deployment's next unfrozen
+    window (plus `slack` days), net of the loss of exposures the new versions would open,
+    summed over the set's moves. Take sets best first: a positive set that costs no slot
+    (it joins shared slots already in the plan), then the most valuable per slot, and,
+    while slots remain, every other group a set still closes (rule 4).
 
     An unflagged advisory counts as `1 + 9 * min(1, lam * likelihood / 1000)` times its
-    base weight. Each group tries the newest `cells` distinct closing versions; once
-    `budget` seconds are spent the remaining groups try only the newest one. The defaults
-    are the lab's choice (lab/RESULTS.md)."""
+    base weight. Each group values sets seeded by its newest `cells` distinct closing
+    versions; once `budget` seconds are spent, only the newest. Whether a group has a set
+    at all is always decided exactly, over every closing release. The defaults are the
+    lab's choice (lab/RESULTS.md)."""
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
     budget: float = 0.05
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
-        started = time.monotonic()
-        tables: dict = {}
-        found = groups(state, day)
-        options = []
-        for group in found:
-            tries = self.cells if time.monotonic() - started < self.budget else 1
-            options.append(self.options(state, group, day, tries, tables))
-        return ordered(select(found, options, slots))
-
-    def options(self, state: State, group: Group, day: int, tries: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-                tables: dict) -> list[tuple]:
-        """(value, version key, version text) of the newest `tries` distinct closing live
-        versions of `group`. `tables` caches, for one plan, each package's per-advisory
-        factors and new-exposure costs."""
-        deployment, package = group.deployment, group.package
-        horizon = gap(deployment, day) + self.slack
-        factor, band = self.factors(state, package, day, tables)
-        fresh = tables.get((package.ecosystem, package.name, horizon))
-        if fresh is None:      # an exposure the upgrade would open today, per unit of criticality
-            fresh = tables[package.ecosystem, package.name, horizon] = [
-                f * days(horizon, b) for f, b in zip(factor, band)]
-        criticality = deployment.criticality
-        held = [0.0] * len(factor)        # what each exposure held now costs if left open
-        for index in bits(group.held):
-            opened = deployment.exposures[package.advisories[index]]
-            held[index] = criticality * factor[index] * days(horizon, opened + band[index] - day)
-        held_cost, fresh_cost = held.__getitem__, fresh.__getitem__
-        found = []
-        for index, mask, key, text in package.distinct():
-            if index < group.start:
-                break
-            closes = group.held & ~mask
-            if not closes:
-                continue
-            value = sum(map(held_cost, bits(closes))) \
-                - criticality * sum(map(fresh_cost, bits(mask & ~group.held)))
-            found.append((value, key, text))
-            if len(found) >= tries:
-                break
-        return found
-
-    def factors(self, state: State, package: Package, day: int,
-                tables: dict) -> tuple[list[float], list[int]]:
-        """Per advisory of `package` (by bit): severity times the exploit factor, and the
-        days from opening to the fix-by day."""
-        found = tables.get((package.ecosystem, package.name))
-        if found is None:
-            advisories = [state.advisories[a] for a in package.advisories]
-            found = tables[package.ecosystem, package.name] = (
-                [a.severity * self.exploit(a, day) for a in advisories],
-                [a.days for a in advisories])
-        return found
+        return Selection(self, state, day, slots).run()
 
     def exploit(self, advisory, day: int) -> float:
         """The factor an advisory's exploitation is expected to put on its weight."""
-        if advisory.exploited_day is not None and advisory.exploited_day <= day:
+        if advisory.flagged(day):
             return EXPLOITED
         return 1 + (EXPLOITED - 1) * min(1.0, self.lam * advisory.likelihood / 1000)
 
 
-def select(found: list[Group], options: list[list[tuple]], slots: int) -> list[dict]:  # pylint: disable=too-many-locals
-    """Fill up to `slots` slots, best value first, until every group is upgraded (rule 4).
+class Selection:  # pylint: disable=too-many-instance-attributes
+    """One plan of `Regret`: groups, their best sets, a heap of them, and the plan."""
 
-    An option is a plain group with its best version, or a shared package's version: worth
-    the sum of the positive values of its uncovered groups and covering them all, or, when
-    none is positive, worth the best single value and covering that group. Once a shared
-    version is in the plan, more groups join it for no slot."""
-    uncovered = set(range(len(found)))
-    members: dict[tuple, list] = {}          # (ecosystem, package, key) -> [(value, group)]
-    texts: dict[tuple, str] = {}
-    heap: list = []
-    for index, (group, choices) in enumerate(zip(found, options)):
-        if group.shared:
-            for value, key, text in choices:
-                slot = (group.package.ecosystem, group.package.name, key)
-                members.setdefault(slot, []).append((value, index))
-                texts[slot] = text
+    def __init__(self, policy: Regret, state: State, day: int, slots: int):
+        self.policy, self.state, self.day = policy, state, day
+        self.plan = Plan(slots)
+        self.started = time.monotonic()
+        self.found = groups(state, day)
+        self.of_deployment: dict[str, list[int]] = {}
+        for index, group in enumerate(self.found):
+            self.of_deployment.setdefault(group.deployment.deployment_id, []).append(index)
+        self.uncovered = set(range(len(self.found)))
+        self.stamps = [0] * len(self.found)
+        self.heap: list = []
+        self.users: dict[tuple, set[int]] = {}      # shared slot -> groups whose best set uses it
+        self.waiting: set[int] = set()              # groups with no set that fits now
+        self.factors: dict[tuple, tuple] = {}
+        self.fresh: dict[tuple, list] = {}
+        self.held = {d: held_masks(state, state.deployments[d]) for d in self.of_deployment}
+        self.sets: dict[tuple, Moves | None] = {}   # a seed's set for some fixed moves, slots aside
+        # group -> (value, moves, exact, the deployment's moves then) when last valued
+        self.chosen: dict[int, tuple | None] = {}
+
+    def run(self) -> list[dict]:
+        """Fill the plan. Groups are ranked first by an estimate (their best single move);
+        a group's exact set is searched when it reaches the top of the heap. When the heap
+        is empty and slots remain, every uncovered group is searched exactly, and the plan
+        is done only when none has a set that fits (rule 4)."""
+        for index in range(len(self.found)):
+            self.evaluate(index, exact=False)
+        while self.heap:
+            self.drain()
+            if self.plan.used >= self.plan.slots:     # a full plan owes rule 4 nothing
+                break
+            for index in sorted(self.uncovered):
+                self.evaluate(index, exact=True)
+        return self.plan.upgrades()
+
+    # ---- the heap ------------------------------------------------------------------------
+
+    def signature(self, index: int) -> frozenset:
+        """The moves the plan already holds for the group's deployment."""
+        fixed = self.plan.fixed(self.found[index].deployment)
+        return frozenset((key, move[0]) for key, move in fixed.items())
+
+    def evaluate(self, index: int, exact: bool) -> None:
+        """Value the group now (its exact best set, or an estimate) and push it, or mark it
+        waiting when nothing fits."""
+        self.stamps[index] += 1
+        self.waiting.discard(index)
+        if index not in self.uncovered:
+            return
+        found = self.best(index) if exact else self.estimate(index)
+        if found is None:
+            self.chosen[index] = None
+            self.waiting.add(index)
+            return
+        self.chosen[index] = (*found, exact, self.signature(index))
+        self.push(index)
+
+    def push(self, index: int) -> None:
+        """Push the group's chosen set (or estimate), ranked by value per slot."""
+        value, extra, exact, _ = self.chosen[index]
+        cost = self.plan.cost(extra)
+        for key, (version, _) in extra.items():
+            if key[0] != "plain":
+                self.users.setdefault((*key, version), set()).add(index)
+        if cost == 0 and value > 0:
+            rank = (0, -value)
+        elif value > 0:
+            rank = (1, -value / cost)
         else:
-            value, _, text = max(choices, key=lambda c: c[0])
-            heapq.heappush(heap, (-value, group.package.ecosystem, group.package.name, text,
-                                  group.deployment.deployment_id, 0, index))
-    stamps: dict[tuple, int] = {}
-    taken: set[tuple] = set()
+            rank = (2, -value / max(cost, 1))
+        group = self.found[index]
+        heapq.heappush(self.heap, (rank, group.deployment.deployment_id, group.key,
+                                   self.stamps[index], index, exact))
 
-    def worth(slot: tuple):
-        """(value, the groups it covers) of a shared version now, or None."""
-        waiting = [(v, i) for v, i in members[slot] if i in uncovered]
-        if not waiting:
+    def drain(self) -> None:
+        """Take sets from the heap, best first. An estimate, or a set valued before its
+        deployment's moves changed, is searched again and pushed back instead."""
+        while self.heap:
+            _, _, _, stamp, index, _ = heapq.heappop(self.heap)
+            if stamp != self.stamps[index] or index not in self.uncovered:
+                continue
+            _, extra, exact, signature = self.chosen[index]
+            if not exact:
+                self.evaluate(index, exact=True)
+                continue
+            if signature != self.signature(index) or not self.plan.fits(extra):
+                self.evaluate(index, exact=False)      # estimates offer only what fits
+                continue
+            group = self.found[index]
+            opened = self.plan.add(group.deployment, extra)
+            for other in self.of_deployment[group.deployment.deployment_id]:
+                if self.found[other].key in extra:
+                    self.uncovered.discard(other)
+            cheaper = set()
+            for slot in opened:
+                cheaper |= self.users.get(slot, set())
+            for other in sorted(cheaper & self.uncovered):
+                if self.chosen.get(other) is not None:
+                    self.stamps[other] += 1
+                    self.push(other)
+            if opened and self.plan.used < self.plan.slots:
+                for other in sorted(self.waiting & self.uncovered):
+                    self.evaluate(other, exact=True)
+
+    # ---- values --------------------------------------------------------------------------
+
+    def estimate(self, index: int) -> tuple[float, Moves] | None:
+        """(value, the single move) of the group's best closing move that fits on its own,
+        among the newest `cells` distinct closing versions; None when none fits."""
+        group = self.found[index]
+        best, tried = None, 0
+        for position, mask, version, text in group.package.distinct():
+            if position < group.start:
+                break
+            move = {group.key: (version, text)}
+            if not group.held & ~mask or not self.plan.fits(move):
+                continue
+            tried += 1
+            value = self.value(group.deployment, move)
+            if best is None or value > best[0]:
+                best = (value, move)
+            if tried >= self.policy.cells:
+                break
+        return best
+
+    def best(self, index: int) -> tuple[float, Moves] | None:
+        """(value, moves) of the group's best set that fits the plan now, or None."""
+        group = self.found[index]
+        deployment = group.deployment
+        fixed = self.plan.fixed(deployment)
+        if group.key in fixed:
             return None
-        helped = [i for v, i in waiting if v > 0]
-        if helped and slot not in taken:
-            return sum(v for v, _ in waiting if v > 0), helped
-        best = max(waiting, key=lambda m: (m[0], -m[1]))
-        return best[0], [best[1]]
+        tries = self.policy.cells if time.monotonic() - self.started < self.policy.budget else 1
+        best, tried = None, 0
+        for position, mask, version, text in group.package.distinct():
+            if position < group.start:
+                break
+            if not group.held & ~mask or not self.plan.fits({group.key: (version, text)}):
+                continue       # a set that holds this seed costs at least the seed
+            tried += 1
+            found = self.complete(deployment, fixed, group.key, (version, text))
+            if found is not None:
+                value = self.value(deployment, found)
+                if best is None or value > best[0]:
+                    best = (value, found)
+            if tried >= tries:
+                break
+        if best is not None or self.plan.used >= self.plan.slots:
+            return best                # a full plan owes rule 4 nothing
+        for version, text in group.package.live()[group.start:]:     # exactly, oldest first
+            if not group.held & ~group.package.mask(version)                     or not self.plan.fits({group.key: (version, text)}):
+                continue
+            found = self.complete(deployment, fixed, group.key, (version, text))
+            if found is not None:
+                return self.value(deployment, found), found
+        return None
 
-    def push(slot: tuple) -> None:
-        stamps[slot] = stamps.get(slot, 0) + 1
-        now = worth(slot)
-        if now is not None:
-            heapq.heappush(heap, (-now[0], slot[0], slot[1], texts[slot], "", stamps[slot],
-                                  slot))
+    def complete(self, deployment: Deployment, fixed: Moves, key: tuple, move: tuple) -> Moves | None:
+        """`bundles.complete` for one seed within the plan's slots. The set found without the
+        slot limit is kept for the plan; the search is run within the limit only when that
+        set does not fit."""
+        memo = (deployment.deployment_id, key, move[0], frozenset((k, m[0]) for k, m in fixed.items()))
+        if memo not in self.sets:
+            self.sets[memo] = complete(self.state, deployment, fixed, {key: move}, lambda _: True)
+        found = self.sets[memo]
+        if found is None or self.plan.fits(found):
+            return found
+        return complete(self.state, deployment, fixed, {key: move}, self.plan.fits)
 
-    for slot in members:
-        push(slot)
-    upgrades, used = [], 0
-    while heap and uncovered:
-        _, _, _, text, _, stamp, item = heapq.heappop(heap)
-        if isinstance(item, int):                       # a plain group
-            if used < slots:
-                used += 1
-                uncovered.discard(item)
-                upgrades.append(upgrade(found[item], text))
-            continue
-        cost = 0 if item in taken else 1
-        now = worth(item) if stamp == stamps[item] else None
-        if now is None or used + cost > slots:
-            continue
-        used += cost
-        taken.add(item)
-        touched = {item}
-        for index in now[1]:
-            uncovered.discard(index)
-            upgrades.append(upgrade(found[index], text))
-            touched.update((item[0], item[1], key) for _, key, _ in options[index])
-        for slot in touched:
-            push(slot)
-    return upgrades
+    def value(self, deployment: Deployment, moves: Moves) -> float:
+        """What carrying out `moves` saves over the horizon, net of what it opens."""
+        horizon = gap(deployment, self.day) + self.policy.slack
+        held = self.held[deployment.deployment_id]
+        total = 0.0
+        for key, (version, _) in moves.items():
+            package = self.state.packages[key]
+            factor, band = self.package_factors(package)
+            fresh = self.fresh.get((key, horizon))
+            if fresh is None:
+                fresh = self.fresh[key, horizon] = [f * days(horizon, b) for f, b in zip(factor, band)]
+            mask, mine = package.mask(version), held.get(key, 0)
+            for bit in bits(mine & ~mask):
+                opened = deployment.exposures[package.advisories[bit]]
+                total += deployment.criticality * factor[bit] * days(horizon, opened + band[bit] - self.day)
+            total -= deployment.criticality * sum(map(fresh.__getitem__, bits(mask & ~mine)))
+        return total
+
+    def package_factors(self, package: Package) -> tuple[list[float], list[int]]:
+        """Per advisory of `package` (by bit): severity times the exploit factor, and the
+        days from opening to the fix-by day."""
+        key = (package.ecosystem, package.name)
+        found = self.factors.get(key)
+        if found is None:
+            advisories = [self.state.advisories[a] for a in package.advisories]
+            found = self.factors[key] = (
+                [a.severity * self.policy.exploit(a, self.day) for a in advisories],
+                [a.days for a in advisories])
+        return found
 
 
 def gap(deployment: Deployment, day: int) -> int:

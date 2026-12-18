@@ -429,7 +429,7 @@ class Takeover(ServiceCase):
                 record = json.loads(records[-1])
                 again = c.post(record["path"], OPS, record["body"], key=record["key"])
                 self.assertEqual(again.text, record["response"])
-                self.assertTrue(json.loads(c.send("GET", "/_test/export").text)["format"].endswith("/2"))
+                self.assertTrue(json.loads(c.send("GET", "/_test/export").text)["format"].endswith("/3"))
             finally:
                 app.log.close()
 

@@ -1,7 +1,8 @@
 """A package's releases and advisories, and which advisories each version is inside.
 
 A package is an ecosystem and a name. A release is identified by its version's key (two
-spellings of one version are one release) and keeps the text it was released as.
+spellings of one version are one release) and keeps the text it was released as and what it
+requires (stage 3).
 
 The version line of a package is cut into cells at every `introduced` and `fixed` version
 of its advisories' ranges; inside a cell every version is inside the same advisories. A
@@ -22,6 +23,8 @@ class Package:  # pylint: disable=too-many-instance-attributes
         self.ecosystem, self.name = ecosystem, name
         self.released: dict[tuple, str] = {}          # version key -> text as released
         self.yanked: set[tuple] = set()               # keys of yanked releases
+        # version key -> ((dependency (ecosystem, name), low key, high key), ...), stage 3
+        self.requires: dict[tuple, tuple] = {}
         self.advisories: list[str] = []               # advisory ids; index = bit
         self.ranges: list[list[tuple]] = []           # (introduced, fixed) keys per advisory
         self._points: list[tuple] | None = None       # cell starts after the first cell
@@ -33,9 +36,10 @@ class Package:  # pylint: disable=too-many-instance-attributes
 
     # ---- changes -------------------------------------------------------------------------
 
-    def add_release(self, key: tuple, text: str) -> None:
-        """Record a release."""
+    def add_release(self, key: tuple, text: str, needs: tuple = ()) -> None:
+        """Record a release and what it requires."""
         self.released[key] = text
+        self.requires[key] = needs
         self._live = self._suffix = self._distinct = None
 
     def yank(self, key: tuple) -> None:
