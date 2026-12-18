@@ -91,9 +91,15 @@ def _crane(text: str):
 PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
-@functools.lru_cache(maxsize=65536)
 def key(ecosystem: str, text) -> tuple | None:
-    """The key version `text` of `ecosystem` sorts by, or None when it is not one."""
+    """The key version `text` of `ecosystem` sorts by, or None when it is not one. Anything
+    but a string is not a version; it is checked before the cache, which hashes its
+    arguments (a list or an object from a request body cannot be hashed)."""
     if not isinstance(text, str) or not text.isascii() or len(text) > LONGEST:
         return None
+    return _key(ecosystem, text)
+
+
+@functools.lru_cache(maxsize=65536)
+def _key(ecosystem: str, text: str) -> tuple | None:
     return PARSERS[ecosystem](text)

@@ -83,6 +83,78 @@ class Ecosystems(ServiceCase):
         self.refused(scan(c, "d1", ("heron", "libz", "2.1"), day=1), 409, "unknown_release")
 
 
+class WrongTypes(ServiceCase):
+    def test_every_version_field_of_a_wrong_type_is_422(self):
+        c = self.client
+        release(c, "plain", "libz", "1.0.0")
+        for value in ([], {}, ["1.0.0"], {"x": 1}, 5, True, None, 1.5):
+            for path, token, body in (
+                    ("/releases", FEED, {"package": "libz", "version": value, "day": 0}),
+                    ("/yanks", FEED, {"package": "libz", "version": value, "day": 0}),
+                    ("/advisories", FEED, {"advisory_id": "A9", "package": "libz", "severity": 5,
+                                           "likelihood": 5, "day": 0,
+                                           "ranges": [{"introduced": value, "fixed": "2.0.0"}]}),
+                    ("/advisories", FEED, {"advisory_id": "A9", "package": "libz", "severity": 5,
+                                           "likelihood": 5, "day": 0,
+                                           "ranges": [{"introduced": "1.0.0", "fixed": value}]}),
+                    ("/deployments/d1/scans", SCANNER, {"day": 0, "packages": [
+                        {"package": "libz", "version": value}]})):
+                if value is None and path == "/advisories":
+                    continue                                  # a null bound is a valid range
+                with self.subTest(path=path, value=value):
+                    self.refused(c.post(path, token, body), 422, "validation_failed")
+        for kind in ("plain", "wren", "heron", "crane"):
+            for value in ([], {}, None, 5, True):
+                self.assertIsNone(key(kind, value))
+
+
+class NoServerErrors(ServiceCase):
+    """No body, however wrongly typed at any depth, answers 500."""
+    WRONG = ([], {}, None, 1.5, True, -1, "", "x" * 300, ["1.0.0"], {"a": []}, 10 ** 30)
+
+    def test_every_field_at_every_depth(self):
+        c = self.client
+        release(c, "plain", "libz", "1.0.0")
+        bodies = {
+            "/releases": (FEED, {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0}),
+            "/yanks": (FEED, {"ecosystem": "plain", "package": "libz", "version": "1.0.0", "day": 0}),
+            "/advisories": (FEED, {"advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+                                   "ranges": [{"introduced": None, "fixed": "2.0.0"}], "severity": 5,
+                                   "likelihood": 5, "day": 0}),
+            "/advisories/A1/exploited": (FEED, {"day": 0}),
+            "/deployments/d1/scans": (SCANNER, {"day": 0, "packages": [
+                {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}]}),
+            "/deployments/d1/changes": (OPS, {"day": 0, "criticality": 2, "windows": [1]}),
+            "/tokens": (OPS, {"team_id": "t1", "token": "new", "day": 0}),
+            "/freezes": (OPS, {"deployment_id": "d1", "from": 0, "until": 1, "day": 0}),
+            "/plans": (OPS, {"day": 0, "slots": 1}),
+        }
+        for path, (token, body) in bodies.items():
+            for mutated in mutations(body, self.WRONG):
+                got = c.post(path, token, mutated)
+                self.assertLess(got.status, 500, (path, mutated, got.text))
+        for value in self.WRONG:
+            got = c.send("POST", "/_test/import", raw=json.dumps({"format": value, "base": value,
+                                                                  "records": value, "digest": value}).encode())
+            self.assertEqual(got.status, 422, got.text)
+
+
+def mutations(body, wrong):
+    """`body` with each value, at every depth, replaced by each of `wrong`."""
+    if isinstance(body, dict):
+        for name, value in body.items():
+            for other in wrong:
+                yield {**body, name: other}
+            for inner in mutations(value, wrong):
+                yield {**body, name: inner}
+    elif isinstance(body, list):
+        for index, value in enumerate(body):
+            for other in wrong:
+                yield body[:index] + [other] + body[index + 1:]
+            for inner in mutations(value, wrong):
+                yield body[:index] + [inner] + body[index + 1:]
+
+
 class Yanks(ServiceCase):
     def test_a_yank(self):
         c = self.client
