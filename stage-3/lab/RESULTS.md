@@ -83,7 +83,8 @@ slack=6 59.7, slack=10 59.7 — a plateau; slack 6 (stage 2's) was kept.
 
 ## What the earlier held-out runs found, and what changed
 
-The same seeds were played four times before the table above; the first three found something.
+The same seeds were played four times: the first three runs each found something, the
+fourth is the table above.
 - Third run: seed 202 (largest shared) broke rule 4 on day 179: the sweep spent its time
   on exact set searches before single moves. The sweep now adds every single move first.
 - Between runs the full-size load check (U8) made plans cheaper and bounded: estimates look
