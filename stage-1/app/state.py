@@ -81,6 +81,7 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
         self.published_day = body["day"]
         self.exploited_day: int | None = None
         self.bit = bit
+        self.days = fix_by(0, self.severity)            # from opening to the fix-by day
 
     def record(self) -> dict:
         """The advisory as the API shows it (spec §7)."""
@@ -244,7 +245,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         """One exposure record (spec §9)."""
         advisory = self.advisories[advisory_id]
         opened = deployment.exposures[advisory_id]
-        due = fix_by(opened, advisory.severity)
+        due = opened + advisory.days
         return {"deployment_id": deployment.deployment_id, "advisory_id": advisory_id,
                 "package": advisory.package, "version": deployment.running[advisory.package],
                 "opened_day": opened, "fix_by": due,
@@ -271,24 +272,26 @@ class State:  # pylint: disable=too-many-instance-attributes
         """An open exposure's weight on `day` (spec §11), with the current criticality."""
         advisory = self.advisories[advisory_id]
         exploited = advisory.exploited_day is not None and advisory.exploited_day <= day
-        late = day > fix_by(deployment.exposures[advisory_id], advisory.severity)
+        late = day > deployment.exposures[advisory_id] + advisory.days
         return (deployment.criticality * advisory.severity * (EXPLOITED if exploited else 1)
                 * (OVERDUE if late else 1))
 
     def summary(self) -> dict:
         """`GET /summary` (spec §11), as of the highest accepted day."""
         day, count, overdue, exploited, risk = self.day, 0, 0, 0, 0
+        advisories = self.advisories
         for deployment in self.deployments.values():
-            criticality = deployment.criticality
+            weight = 0
             for advisory_id, opened in deployment.exposures.items():
-                advisory = self.advisories[advisory_id]
-                count += 1
-                late = day > fix_by(opened, advisory.severity)
+                advisory = advisories[advisory_id]
+                late = day > opened + advisory.days
                 flagged = advisory.exploited_day is not None
                 overdue += late
                 exploited += flagged
-                risk += (criticality * advisory.severity
-                         * (EXPLOITED if flagged and advisory.exploited_day <= day else 1)
-                         * (OVERDUE if late else 1))
+                weight += (advisory.severity
+                           * (EXPLOITED if flagged and advisory.exploited_day <= day else 1)
+                           * (OVERDUE if late else 1))
+            count += len(deployment.exposures)
+            risk += deployment.criticality * weight
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}

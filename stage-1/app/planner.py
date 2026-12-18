@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from .catalog import Package
-from .state import EXPLOITED, OVERDUE, Deployment, State, fix_by
+from .state import EXPLOITED, OVERDUE, Deployment, State
 
 
 @dataclass
@@ -150,7 +150,7 @@ class Regret:  # pylint: disable=too-many-instance-attributes
             advisories = [state.advisories[a] for a in package.advisories]
             found = tables[package.name] = (
                 [a.severity * self.exploit(a, day) for a in advisories],
-                [fix_by(0, a.severity) for a in advisories])
+                [a.days for a in advisories])
         return found
 
     def exploit(self, advisory, day: int) -> float:
