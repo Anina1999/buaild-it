@@ -54,7 +54,7 @@ class Http:
 
     def conn(self) -> http.client.HTTPConnection:
         if getattr(self.local, "conn", None) is None:
-            self.local.conn = http.client.HTTPConnection(self.host, self.port, timeout=15)
+            self.local.conn = http.client.HTTPConnection(self.host, self.port, timeout=60)
         return self.local.conn
 
     def call(self, method, path, token=None, body=None, key=None, timeout_ok=1.0):
