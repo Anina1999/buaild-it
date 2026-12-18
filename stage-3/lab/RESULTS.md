@@ -25,15 +25,49 @@ python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-4 
 ## Chosen policy
 
 `planner.Regret(slack=6, lam=0.0)`, `cells=32`, `glance=3`, `budget=0.05` s, `nodes=200`,
-`glimpse=0.2` s, `stop=0.3` s, `limit=0.5` s, `last=0.7` s (the defaults in `app/planner.py`). Each group
+`glimpse=0.2` s, `stop=0.3` s, `limit=0.8` s (the defaults in `app/planner.py`). Each group
 (a windowed, unfrozen deployment and a package with a closable exposure) is ranked by an
 estimate (its best single move among its newest 3 closing versions); when it reaches the top
 of the heap its sets are searched (`bundles.complete`, each search for value stopped at 200
 partial sets) and valued over the deployment's next unfrozen window plus 6 days, net of what
 the new versions open. A set that opens a shared slot also counts what other deployments
 gain by joining it free. Choosing by value ends at 0.3 s; then, while slots remain, rule
-4's sweep adds every allowed single closing move (until 0.7 s), then exact sets while time
-is left (until 0.5 s).
+4's sweep adds every allowed single closing move, then exact sets, until 0.8 s.
+
+The table below was played at commit 1925c11, whose sweep stopped single moves at 0.7 s and
+sets at 0.5 s. The review fix (4f36229) changed only rule 4's sweep: one deadline of 0.8 s,
+closing releases cached per group, groups with no single move or no set not searched again
+while nothing changed for them, and set searches skipped when the first broken requirement
+cannot be mended. On these quarters no plan came near 0.8 s (slowest call 0.314 s), so the
+sweep's deadline was not reached; the sweep's other changes alter only how fast it decides.
+
+## Open limits (review of stage 3, rulings of the Delivery Manager)
+
+- Rule 4 at volume (review R1). Single closing moves are swept for every uncovered group;
+  at the full volume of spec §2 (synthetic, about 3,200 candidate groups) none was missed at
+  `slots` 18, 100 and 1000 (native and in the image's Python), but at `slots=1000` the sweep
+  ends at the 0.8 s deadline, so heavy host load could still cut it short. Exact searches
+  for sets of several upgrades past 0.8 s on fleets of about 3,000 candidate groups with
+  `slots` of a few hundred or more are best-effort: an exhaustive sweep there takes 1.3 s
+  natively and 1.5-2 s in the image. At the simulator's scale (`slots` at most 36) every
+  quarter in five lab runs passed rule 4.
+- Import at volume (review R2). `POST /_test/import` of a synthetic 180-day full-volume
+  export takes about 11 s (spread shape) and 25 s (skewed shape) in the image, against the
+  10 s limit. Restart over the same states takes 12-24 s (limit 60 s).
+- 50 concurrent plans for 50 different days at full volume take 2-3 s (the residue of
+  stages 1 and 2).
+
+## Import of this service's own documents
+
+A document in this service's own format (`exposure-state/3`) is replayed on trust: its
+digest over the base, the records (as their log text) and the floor is checked, and its
+records are applied without being validated or answered again; a refusal only takes its
+key. A `/3` document with a stale digest, a wrong format, an extra or missing member, a
+record that is not text, a truncated body, or any other change that does not carry a digest
+recomputed over it is `422` and changes nothing. A document of an earlier stage
+(`exposure-state/1` or `/2`) is replayed and every answer compared, as before. The one
+weakening, against plan D11: a `/3` document whose records are altered *and* whose digest
+is recomputed over them is accepted. Restart replays the service's own log the same way.
 
 ## Held-out quarters (not used for tuning)
 
