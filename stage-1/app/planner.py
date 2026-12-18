@@ -95,7 +95,7 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
-    budget: float = 0.4
+    budget: float = 0.1
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         started = time.monotonic()
