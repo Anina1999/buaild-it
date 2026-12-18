@@ -179,7 +179,7 @@ class Cases(unittest.TestCase):
         before = self.c.get("/exposures", OPS).text
         self.assertEqual(self.c.get("/exposures", OPS).text, before)      # a plan changes nothing
         self.assertEqual(self.c.get("/deployments/d1", OPS).json["deployment"]["packages"],
-                         [{"package": "p", "version": "1.0.0"}])
+                         [{"ecosystem": "plain", "package": "p", "version": "1.0.0"}])
 
     def test_an_upgrade_that_opens_a_heavier_exposure_still_fills_the_plan(self):
         for v in ("1.0.0", "2.0.0"):
@@ -192,7 +192,7 @@ class Cases(unittest.TestCase):
         for day, policy in ((0, planner.POLICY), (7, planner.baseline)):
             self.app.policy = policy
             plan = self.post("/plans", OPS, {"day": day, "slots": 3}, 201)["plan"]
-            self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "package": "p", "version": "2.0.0"}])
+            self.assertEqual(plan["upgrades"], [{"deployment_id": "d1", "ecosystem": "plain", "package": "p", "version": "2.0.0"}])
 
     def test_the_policy_closes_everything_with_one_upgrade(self):
         for v in ("1.0.0", "1.1.0", "1.2.0", "1.3.0"):
@@ -202,10 +202,10 @@ class Cases(unittest.TestCase):
                                             "ranges": [{"introduced": None, "fixed": fixed}], "day": 0}, 201)
         self.post("/deployments/d1/scans", SCANNER, {"day": 0, "packages": [{"package": "p", "version": "1.0.0"}]}, 200)
         self.assertEqual(self.post("/plans", OPS, {"day": 0, "slots": 1}, 201)["plan"]["upgrades"],
-                         [{"deployment_id": "d1", "package": "p", "version": "1.3.0"}])
+                         [{"deployment_id": "d1", "ecosystem": "plain", "package": "p", "version": "1.3.0"}])
         self.app.policy = planner.baseline     # spec §14: the oldest version that closes A
         self.assertEqual(self.post("/plans", OPS, {"day": 7, "slots": 1}, 201)["plan"]["upgrades"],
-                         [{"deployment_id": "d1", "package": "p", "version": "1.1.0"}])
+                         [{"deployment_id": "d1", "ecosystem": "plain", "package": "p", "version": "1.1.0"}])
 
 
 if __name__ == "__main__":

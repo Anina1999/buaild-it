@@ -7,7 +7,7 @@ import sys
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .service import App, dumps
+from .service import HTML, JSON, App, dumps
 
 BODY_LIMIT = 1 << 20              # an API request body (spec §2's data volume is far below)
 TEST_LIMIT = 512 << 20            # POST /_test/reset and /_test/import
@@ -15,6 +15,10 @@ REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request",
            401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
            405: "Method Not Allowed", 409: "Conflict", 422: "Unprocessable Content",
            500: "Internal Server Error"}
+
+
+PAGE_POLICY = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+               "connect-src 'self'; base-uri 'none'; form-action 'none'")
 
 
 class TooLarge(Exception):
@@ -55,13 +59,14 @@ class Handler(BaseHTTPRequestHandler):
                                             "message": "malformed request body"}}))
             return
         try:
-            status, text = self.server.app.handle(
+            status, text, kind = self.server.app.handle(
                 self.command, self.path, lambda name: self.headers.get_all(name) or [], body)
         except Exception:  # pylint: disable=broad-exception-caught  # a bug answers 500, the worker lives
             traceback.print_exc(file=sys.stderr)
             self.close_connection = True
-            status, text = 500, dumps({"error": {"code": "internal", "message": "internal error"}})
-        self.send(status, text)
+            status, text, kind = 500, dumps({"error": {"code": "internal",
+                                                       "message": "internal error"}}), JSON
+        self.send(status, text, kind)
 
     def body(self, limit: int) -> bytes:
         """The request body, from Content-Length or chunked encoding."""
@@ -89,12 +94,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ConnectionError("the body ended early")
         return data
 
-    def send(self, status: int, text: str) -> None:
+    def send(self, status: int, text: str, kind: str = JSON) -> None:
         """The whole response in one write."""
         data = text.encode()
         head = [f"HTTP/1.1 {status} {REASONS.get(status, 'Status')}"]
         if status != 204:
-            head += ["Content-Type: application/json", f"Content-Length: {len(data)}"]
+            head += [f"Content-Type: {kind}", f"Content-Length: {len(data)}"]
+        if kind == HTML:     # the dashboard: nothing from another host, nothing cached
+            head += ["Cache-Control: no-store", f"Content-Security-Policy: {PAGE_POLICY}"]
         if self.close_connection:
             head.append("Connection: close")
         self.wfile.write(("\r\n".join(head) + "\r\n\r\n").encode() + data)

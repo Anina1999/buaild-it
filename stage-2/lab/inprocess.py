@@ -43,7 +43,7 @@ class InProcess:
             headers["Idempotency-Key"] = [key]
         raw = json.dumps(body).encode() if body is not None else b""
         started = time.monotonic()
-        status, text = self.app.handle(method, target, lambda n: headers.get(n, []), raw)
+        status, text, _ = self.app.handle(method, target, lambda n: headers.get(n, []), raw)
         took = time.monotonic() - started
         self.calls += 1
         self.slowest = max(self.slowest, took)

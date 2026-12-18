@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import bisect
 
-from . import validate
+from . import versions
 from .catalog import Package
 
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))       # spec §9: severity floor, days to fix
@@ -35,14 +35,20 @@ class Deployment:  # pylint: disable=too-few-public-methods
         self.team_id = row["team_id"]
         self.criticality = row["criticality"]
         self.windows = list(row["windows"])
-        self.running: dict[str, str] = {}              # package -> version text
+        # (ecosystem, package) -> (version text as the latest scan wrote it, version key)
+        self.running: dict[tuple[str, str], tuple[str, tuple]] = {}
         self.last_scan_day: int | None = None
         self.exposures: dict[str, int] = {}            # advisory id -> opened day
+        self.freezes: list[tuple[int, int]] = []       # (from, until), stage 2
         self._order: list[str] | None = None
 
     def windowed(self, day: int) -> bool:
         """Spec §3: whether `day` is in the deployment's windows."""
         return day % 7 in self.windows
+
+    def frozen(self, day: int) -> bool:
+        """Spec stage 2, Freezes: whether `day` is in one of the deployment's freezes."""
+        return any(start <= day <= until for start, until in self.freezes)
 
     def ordered(self) -> list[str]:
         """The advisory ids of the open exposures, in order."""
@@ -64,8 +70,8 @@ class Deployment:  # pylint: disable=too-few-public-methods
         """`GET /deployments/{id}`'s record (spec §8)."""
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": self.criticality, "windows": list(self.windows),
-                "packages": [{"package": p, "version": self.running[p]}
-                             for p in sorted(self.running)],
+                "packages": [{"ecosystem": e, "package": p, "version": self.running[e, p][0]}
+                             for e, p in sorted(self.running)],
                 "last_scan_day": self.last_scan_day}
 
 
@@ -74,7 +80,9 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
 
     def __init__(self, body: dict, bit: int):
         self.advisory_id = body["advisory_id"]
+        self.ecosystem = body.get("ecosystem", "plain")
         self.package = body["package"]
+        self.key = (self.ecosystem, self.package)
         self.ranges = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in body["ranges"]]
         self.severity = body["severity"]
         self.likelihood = body["likelihood"]
@@ -85,7 +93,8 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
 
     def record(self) -> dict:
         """The advisory as the API shows it (spec §7)."""
-        return {"advisory_id": self.advisory_id, "package": self.package,
+        return {"advisory_id": self.advisory_id, "ecosystem": self.ecosystem,
+                "package": self.package,
                 "ranges": self.ranges, "severity": self.severity,
                 "likelihood": self.likelihood, "published_day": self.published_day,
                 "exploited_day": self.exploited_day}
@@ -111,9 +120,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.by_team: dict[str, list[str]] = {t: [] for t in self.teams}
         for deployment_id in self.order:
             self.by_team[self.deployments[deployment_id].team_id].append(deployment_id)
-        self.packages: dict[str, Package] = {}
+        self.packages: dict[tuple[str, str], Package] = {}   # (ecosystem, name) -> package
         self.advisories: dict[str, Advisory] = {}
-        self.runs: dict[str, set[str]] = {}              # package -> deployments running it
+        self.runs: dict[tuple[str, str], set[str]] = {}       # package -> deployments running it
         self.plans: dict[int, dict] = {}
         # (caller kind, key) -> (path, canonical body, status, response): spec §12
         self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
@@ -147,35 +156,58 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     # ---- the feed (spec §6, §7) ----------------------------------------------------------
 
-    def package(self, name: str) -> Package:
-        """The package `name`, created on first mention."""
-        found = self.packages.get(name)
+    def package(self, key: tuple[str, str]) -> Package:
+        """The package (ecosystem, name), created on first mention."""
+        found = self.packages.get(key)
         if found is None:
-            found = self.packages[name] = Package(name)
+            found = self.packages[key] = Package(*key)
         return found
 
     def release(self, body: dict) -> dict:
-        """`POST /releases`."""
-        known = self.packages.get(body["package"])
-        if known is not None and body["version"] in known.released:
+        """`POST /releases`: a version written another way is the same release."""
+        kind = body.get("ecosystem", "plain")
+        version = versions.key(kind, body["version"])
+        known = self.packages.get((kind, body["package"]))
+        if known is not None and version in known.released:
             raise Refusal(409, "already_released", "that version is already released")
-        self.package(body["package"]).add_release(body["version"],
-                                                  validate.version(body["version"]))
-        return {"release": {"package": body["package"], "version": body["version"],
-                            "day": body["day"]}}
+        self.package((kind, body["package"])).add_release(version, body["version"])
+        return {"release": {"ecosystem": kind, "package": body["package"],
+                            "version": body["version"], "day": body["day"]}}
+
+    def released(self, body: dict) -> tuple[Package, tuple]:
+        """The package and version key of the released version a body names, or
+        `unknown_release`."""
+        kind = body.get("ecosystem", "plain")
+        version = versions.key(kind, body["version"])
+        known = self.packages.get((kind, body["package"]))
+        if known is None or version not in known.released:
+            raise Refusal(409, "unknown_release", "that package and version are not released")
+        return known, version
+
+    def yank(self, body: dict) -> dict:
+        """`POST /yanks` (stage 2): the release stays released; no plan moves to it."""
+        package, version = self.released(body)
+        if version in package.yanked:
+            raise Refusal(409, "already_yanked", "that release is already yanked")
+        package.yank(version)
+        return {"yank": {"ecosystem": package.ecosystem, "package": package.name,
+                         "version": package.released[version], "day": body["day"]}}
 
     def advise(self, body: dict) -> dict:
         """`POST /advisories`: the advisory opens an exposure on every deployment that runs
         a version inside it."""
         if body["advisory_id"] in self.advisories:
             raise Refusal(409, "already_exists", "that advisory is already published")
-        package = self.package(body["package"])
-        ranges = validate.ranges(body["ranges"])
+        kind = body.get("ecosystem", "plain")
+        package = self.package((kind, body["package"]))
+        ranges = [(None if r["introduced"] is None else versions.key(kind, r["introduced"]),
+                   None if r["fixed"] is None else versions.key(kind, r["fixed"]))
+                  for r in body["ranges"]]
         bit = package.add_advisory(body["advisory_id"], ranges)
         advisory = self.advisories[body["advisory_id"]] = Advisory(body, bit)
-        for deployment_id in sorted(self.runs.get(package.name, ())):
+        for deployment_id in sorted(self.runs.get(advisory.key, ())):
             deployment = self.deployments[deployment_id]
-            if package.mask(package.released[deployment.running[package.name]]) & bit:
+            if package.mask(deployment.running[advisory.key][1]) & bit:
                 deployment.open(advisory.advisory_id, body["day"])
         return {"advisory": advisory.record()}
 
@@ -190,25 +222,22 @@ class State:  # pylint: disable=too-many-instance-attributes
     # ---- deployments (spec §8) -----------------------------------------------------------
 
     def scan(self, deployment_id: str, body: dict) -> dict:
-        """`POST /deployments/{id}/scans`: what the deployment runs from now on, and the
-        exposures that follow from it (spec §1 rules 1 and 2, §9)."""
+        """`POST /deployments/{id}/scans`: what the deployment runs from now on, as the scan
+        writes it, and the exposures that follow from it (spec §1 rules 1 and 2, §9)."""
         running = {}
         for entry in body["packages"]:
-            known = self.packages.get(entry["package"])
-            if known is None or entry["version"] not in known.released:
-                raise Refusal(409, "unknown_release", "that package and version are not released")
-            running[entry["package"]] = entry["version"]
+            package, version = self.released(entry)
+            running[package.ecosystem, package.name] = (entry["version"], version)
         deployment = self.deployments[deployment_id]
-        for name in deployment.running:
-            self.runs[name].discard(deployment_id)
-        for name in running:
-            self.runs.setdefault(name, set()).add(deployment_id)
+        for key in deployment.running:
+            self.runs[key].discard(deployment_id)
+        for key in running:
+            self.runs.setdefault(key, set()).add(deployment_id)
         deployment.running = running
         deployment.last_scan_day = body["day"]
         holding = set()
-        for name, text in running.items():
-            package = self.packages[name]
-            holding.update(package.holding(package.released[text]))
+        for key, (_, version) in running.items():
+            holding.update(self.packages[key].holding(version))
         for advisory_id in [a for a in deployment.exposures if a not in holding]:
             deployment.close(advisory_id)
         for advisory_id in sorted(holding):
@@ -224,6 +253,16 @@ class State:  # pylint: disable=too-many-instance-attributes
         if "windows" in body:
             deployment.windows = list(body["windows"])
         return {"deployment": deployment.record()}
+
+    def freeze(self, caller: str, body: dict) -> dict:
+        """`POST /freezes` (stage 2): a team freezes its own deployments, ops any."""
+        deployment = self.deployments.get(body["deployment_id"])
+        if deployment is None or (caller.startswith("team:")
+                                  and caller != f"team:{deployment.team_id}"):
+            raise Refusal(404, "not_found", "no such deployment")
+        deployment.freezes.append((body["from"], body["until"]))
+        return {"freeze": {"deployment_id": body["deployment_id"], "from": body["from"],
+                           "until": body["until"], "day": body["day"]}}
 
     # ---- plans (spec §10) ----------------------------------------------------------------
 
@@ -247,13 +286,15 @@ class State:  # pylint: disable=too-many-instance-attributes
         opened = deployment.exposures[advisory_id]
         due = opened + advisory.days
         return {"deployment_id": deployment.deployment_id, "advisory_id": advisory_id,
-                "package": advisory.package, "version": deployment.running[advisory.package],
+                "ecosystem": advisory.ecosystem, "package": advisory.package,
+                "version": deployment.running[advisory.key][0],
                 "opened_day": opened, "fix_by": due,
                 "exploited": advisory.exploited_day is not None, "overdue": self.day > due}
 
     def list_exposures(self, deployment_ids: list[str], limit: int,
-                       after: tuple[str, str] | None) -> dict:
-        """A page of open exposures of `deployment_ids` (sorted), in order (spec §9)."""
+                       after: tuple[str, str] | None, kind: str | None = None) -> dict:
+        """A page of open exposures of `deployment_ids` (sorted), in order (spec §9); only
+        those of ecosystem `kind` when it is given (stage 2)."""
         rows: list[dict] = []
         start = 0 if after is None else bisect.bisect_left(deployment_ids, after[0])
         for deployment_id in deployment_ids[start:]:
@@ -263,6 +304,8 @@ class State:  # pylint: disable=too-many-instance-attributes
             if after is not None and deployment_id == after[0]:
                 first = bisect.bisect_right(ordered, after[1])
             for advisory_id in ordered[first:]:
+                if kind is not None and self.advisories[advisory_id].ecosystem != kind:
+                    continue
                 if len(rows) == limit:
                     return {"exposures": rows, "has_more": True}
                 rows.append(self.exposure(deployment, advisory_id))

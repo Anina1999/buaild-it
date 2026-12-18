@@ -1,5 +1,5 @@
 """The service without sockets: `App.handle(method, target, headers, body)` answers one
-request (spec §4–§13).
+request (spec §4–§13, stage 2).
 
 Every request runs under one lock. A request is checked in the order of spec §4: the
 token, what the caller may do, the ids in the path, the body, a repeated key, `stale_time`,
@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pathlib
 import sys
 import threading
 from dataclasses import dataclass
@@ -24,8 +25,11 @@ from .state import Refusal, State
 from .store import Log
 from .validate import Invalid
 
-FORMAT = "exposure-state/1"
+FORMAT = "exposure-state/2"
+FORMATS = ("exposure-state/1", FORMAT)      # stage 2 takes over a stage-1 export
 ID = object()          # a path segment that is an id
+JSON, HTML = "application/json", "text/html; charset=utf-8"
+DASHBOARD = (pathlib.Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8")
 
 
 def dumps(value) -> str:
@@ -65,13 +69,15 @@ ROUTES = {
     "advisory": Route("GET", ("advisories", ID), ("ops",)),
     "scan": Route("POST", ("deployments", ID, "scans"), ("scanner",), 200, validate.scan_body),
     "change": Route("POST", ("deployments", ID, "changes"), ("ops",), 200, validate.change_body),
+    "yank": Route("POST", ("yanks",), ("feed",), 200, validate.yank_body),
+    "freeze": Route("POST", ("freezes",), ("team", "ops"), 201, validate.freeze_body),
     "deployment": Route("GET", ("deployments", ID), ("team", "ops")),
     "exposures": Route("GET", ("exposures",), ("team", "ops")),
     "plan": Route("POST", ("plans",), ("ops",), 201, validate.plan_body),
     "summary": Route("GET", ("summary",), ("ops",)),
 }
-OPEN = {("health",): "GET", ("_test", "reset"): "POST", ("_test", "export"): "GET",
-        ("_test", "import"): "POST"}
+OPEN = {("health",): "GET", ("dashboard",): "GET", ("_test", "reset"): "POST",
+        ("_test", "export"): "GET", ("_test", "import"): "POST"}
 
 
 def match(segments: list[str]) -> list[tuple[str, Route, list[str]]]:
@@ -96,6 +102,25 @@ def kind(caller: str) -> str:
     return caller.split(":", 1)[0]
 
 
+def plainless(value):
+    """`value` without its `"ecosystem": "plain"` members, at every depth."""
+    if isinstance(value, dict):
+        return {k: plainless(v) for k, v in value.items()
+                if not (k == "ecosystem" and v == "plain")}
+    if isinstance(value, list):
+        return [plainless(v) for v in value]
+    return value
+
+
+def projection(status: int, text: str):
+    """What replaying a record must give back: the status and the body without plain
+    ecosystems (a stage-1 service never wrote them), and of an error only its code."""
+    body = json.loads(text)
+    if status >= 400:
+        return status, body["error"]["code"]
+    return status, plainless(body)
+
+
 class App:
     """The service: its state, its log and the lock every request takes."""
 
@@ -111,31 +136,34 @@ class App:
     # ---- the entry point -----------------------------------------------------------------
 
     def handle(self, method: str, target: str, headers: Callable[[str], list[str]],
-               body: bytes) -> tuple[int, str]:
-        """Answer one request: (status, body text; empty for 204)."""
+               body: bytes) -> tuple[int, str, str]:
+        """Answer one request: (status, body text, content type); the text is empty for
+        204."""
         path, _, query = target.partition("?")
         segments = [unquote(s) for s in path.split("/")[1:]] if path.startswith("/") else []
         if tuple(segments) in OPEN:
             if OPEN[tuple(segments)] != method:
-                return error(405, "method_not_allowed", "method not allowed")
+                return (*error(405, "method_not_allowed", "method not allowed"), JSON)
             if segments == ["health"]:
-                return 200, dumps({"status": "ok"})
+                return 200, dumps({"status": "ok"}), JSON
+            if segments == ["dashboard"]:
+                return 200, DASHBOARD, HTML
             with self.lock:
                 answer, upto = self.testing(segments[1], body), self.log.mark()
             self.durable(upto)
-            return answer
+            return (*answer, JSON)
         found = match(segments)
         if not found:
-            return error(404, "not_found", "no such endpoint")
+            return (*error(404, "not_found", "no such endpoint"), JSON)
         chosen = [f for f in found if f[1].method == method]
         if not chosen:
-            return error(405, "method_not_allowed", "method not allowed")
+            return (*error(405, "method_not_allowed", "method not allowed"), JSON)
         name, route, ids = chosen[0]
         with self.lock:
             answer = self.call(name, route, ids, path, query, headers, body)
             upto = self.log.mark()
         self.durable(upto)
-        return answer
+        return (*answer, JSON)
 
     def durable(self, upto: int) -> None:
         """Wait until the log is durable up to record `upto`."""
@@ -168,8 +196,8 @@ class App:
             key = validate.idempotency_key(headers("Idempotency-Key"))
         except Invalid as problem:
             return error(422, "validation_failed", str(problem))
-        status, text, record = execute(state, kind(caller), key, path, name, ids, parsed,
-                                       self.policy)
+        who = caller if kind(caller) == "team" else kind(caller)    # whose keys (spec §12)
+        status, text, record = execute(state, who, key, path, name, ids, parsed, self.policy)
         if record is not None:
             try:
                 self.log.append(record.encode())
@@ -217,7 +245,7 @@ class App:
     def imported(document) -> tuple[str | None, list[str]]:
         """The base and records of an exported document; `Invalid` for anything else."""
         validate.obj(document, ("format", "base", "records", "digest"), what="document")
-        if document["format"] != FORMAT or not isinstance(document["records"], list):
+        if document["format"] not in FORMATS or not isinstance(document["records"], list):
             raise Invalid("not a document this service exported")
         base = None if document["base"] is None else canon(document["base"])
         records = [canon(r) for r in document["records"]]
@@ -253,14 +281,14 @@ def read(state: State, name: str, ids: list[str], caller: str, params: dict) -> 
         return {"advisory": state.advisories[ids[0]].record()}
     if name == "summary":
         return state.summary()
-    limit, after = validate.exposure_query(params)
+    limit, after, ecosystem = validate.exposure_query(params)
     if "deployment_id" in params:
         scope = params["deployment_id"]
     elif kind(caller) == "team":
         scope = state.by_team[caller.split(":", 1)[1]]
     else:
         scope = state.order
-    return state.list_exposures(scope, limit, after)
+    return state.list_exposures(scope, limit, after, ecosystem)
 
 
 def execute(state: State, who: str, key: str, path: str, name: str, ids: list[str],  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -278,7 +306,7 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
         status, text = error(409, "stale_time", "day is older than the highest accepted day")
     else:
         try:
-            status, text = ROUTES[name].status, dumps(apply(state, name, ids, body, policy))
+            status, text = ROUTES[name].status, dumps(apply(state, who, name, ids, body, policy))
         except Refusal as refusal:
             status, text = error(refusal.status, refusal.code, refusal.message)
     if status < 300:
@@ -288,8 +316,10 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
                                 "status": status, "response": text})
 
 
-def apply(state: State, name: str, ids: list[str], body: dict, policy: Callable) -> dict:
-    """The state change of a keyed POST; `Refusal` when the state does not allow it."""
+def apply(state: State, who: str, name: str, ids: list[str], body: dict,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
+          policy: Callable) -> dict:
+    """The state change of a keyed POST by `who`; `Refusal` when the state does not allow
+    it."""
     if name == "tokens":
         return state.new_token(body)
     if name == "release":
@@ -302,20 +332,28 @@ def apply(state: State, name: str, ids: list[str], body: dict, policy: Callable)
         return state.scan(ids[0], body)
     if name == "change":
         return state.change(ids[0], body)
+    if name == "yank":
+        return state.yank(body)
+    if name == "freeze":
+        return state.freeze(who, body)
     state.planned(body["day"])
     return state.plan(body, policy(state, body["day"], body["slots"]))
 
 
 def redo(state: State, record) -> None:
-    """Apply one logged request to `state` again and check it answers as it did."""
+    """Apply one logged request to `state` again and check it answers as it did. A record of
+    a stage-1 service replays to the same answer but for `"ecosystem": "plain"` members
+    (`projection`); the logged answer, not the replayed one, is what a repeat returns."""
     validate.obj(record, ("caller", "key", "path", "body", "status", "response"),
                  what="a record")
     path, response, who = record["path"], record["response"], record["caller"]
-    if not isinstance(path, str) or not isinstance(response, str)             or not path.startswith("/") or who not in ("feed", "scanner", "ops"):
+    if not isinstance(path, str) or not isinstance(response, str) or not path.startswith("/") \
+            or not isinstance(who, str) or not (who in ("feed", "scanner", "ops") or (
+                kind(who) == "team" and who.split(":", 1)[1] in state.teams)):
         raise ReplayError("a record is malformed")
     found = [f for f in match([unquote(s) for s in path.split("/")[1:]])
              if f[1].method == "POST"]
-    if len(found) != 1 or who not in found[0][1].callers:
+    if len(found) != 1 or kind(who) not in found[0][1].callers:
         raise ReplayError("a record names no endpoint its caller may call")
     name, route, ids = found[0]
     if unknown_ids(state, name, ids, who, {}):
@@ -326,11 +364,15 @@ def redo(state: State, record) -> None:
         raise ReplayError("a record repeats a key")
 
     def logged(*_):
-        return json.loads(response)["plan"]["upgrades"]
+        return [{"deployment_id": u["deployment_id"], "ecosystem": u.get("ecosystem", "plain"),
+                 "package": u["package"], "version": u["version"]}
+                for u in json.loads(response)["plan"]["upgrades"]]
 
     status, text, _ = execute(state, who, key, path, name, ids, body, logged)
-    if (status, text) != (record["status"], response):
+    if projection(status, text) != projection(record["status"], response):
         raise ReplayError("a record does not replay to its own response")
+    stored = state.keys[(who, key)]
+    state.keys[(who, key)] = (*stored[:3], response)
 
 
 def digest(base: str | None, records: list[str]) -> str:

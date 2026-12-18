@@ -125,7 +125,8 @@ class Endpoints(ServiceCase):
     def test_release(self):
         c = self.client
         got = self.ok(c.post("/releases", FEED, {"package": "libz", "version": "1.2.0", "day": 0}), 201)
-        self.assertEqual(got, {"release": {"package": "libz", "version": "1.2.0", "day": 0}})
+        self.assertEqual(got, {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0",
+                                           "day": 0}})
         self.refused(c.post("/releases", FEED, {"package": "libz", "version": "1.2.0", "day": 0}),
                      409, "already_released")
         self.refused(c.post("/releases", FEED, {"package": "libz", "version": "1.02.0", "day": 0}),
@@ -134,7 +135,7 @@ class Endpoints(ServiceCase):
     def test_advisory(self):
         c = self.client
         got = self.ok(c.post("/advisories", FEED, advisory(package="nothing-yet")), 201)["advisory"]
-        self.assertEqual(got, {"advisory_id": "A1", "package": "nothing-yet",
+        self.assertEqual(got, {"advisory_id": "A1", "ecosystem": "plain", "package": "nothing-yet",
                                "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                                "severity": 75, "likelihood": 100, "published_day": 0,
                                "exploited_day": None})
@@ -158,7 +159,8 @@ class Endpoints(ServiceCase):
             self.ok(c.post("/releases", FEED, {"package": name, "version": v, "day": 0}), 201)
         got = self.ok(c.post("/deployments/d1/scans", SCANNER, scan(1, libz="1.0.0", abc="2.0.0")))
         self.assertEqual(got["deployment"]["packages"],
-                         [{"package": "abc", "version": "2.0.0"}, {"package": "libz", "version": "1.0.0"}])
+                         [{"ecosystem": "plain", "package": "abc", "version": "2.0.0"},
+                          {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}])
         self.assertEqual(got["deployment"]["last_scan_day"], 1)
         self.refused(c.post("/deployments/d1/scans", SCANNER, scan(1, libz="1.0.1")), 409, "unknown_release")
         self.refused(c.post("/deployments/d1/scans", SCANNER, scan(1, other="1.0.0")), 409, "unknown_release")
@@ -237,7 +239,8 @@ class Exposures(ServiceCase):
         c = self.client
         rows = self.ok(c.get("/exposures", OPS))
         self.assertEqual(rows, {"has_more": False, "exposures": [{
-            "deployment_id": "d1", "advisory_id": "A1", "package": "libz", "version": "1.0.0",
+            "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
+            "version": "1.0.0",
             "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False}]})
         # a new version inside the same range keeps the exposure and its days
         self.ok(c.post("/deployments/d1/scans", SCANNER, scan(3, libz="1.1.0")))

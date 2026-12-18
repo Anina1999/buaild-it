@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 import re
 
-VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+from . import versions
+
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 KEY_MAX = 200
@@ -98,18 +99,22 @@ def package(value) -> str:
     return value
 
 
-def parse_version(value) -> tuple[int, int, int] | None:
-    """A version as comparable numbers, or None when `value` is not a version (spec §3)."""
-    found = VERSION.fullmatch(value) if isinstance(value, str) else None
-    return tuple(int(part) for part in found.groups()) if found else None
+def ecosystem(body: dict) -> str:
+    """A body's `ecosystem`: absent means `plain`; anything but the four names is invalid
+    (spec stage 2, Ecosystems)."""
+    if "ecosystem" not in body:
+        return "plain"
+    if not isinstance(body["ecosystem"], str) or body["ecosystem"] not in versions.ECOSYSTEMS:
+        raise Invalid("ecosystem is not one of plain, wren, heron, crane")
+    return body["ecosystem"]
 
 
-def version(value, what: str = "version") -> tuple[int, int, int]:
-    """A version (spec §3, Versions), as comparable numbers."""
-    parsed = parse_version(value)
-    if parsed is None:
-        raise Invalid(f"{what} is not a version")
-    return parsed
+def version(value, kind: str, what: str = "version") -> tuple:
+    """A version of ecosystem `kind` (spec stage 2, Versions), as its key."""
+    found = versions.key(kind, value)
+    if found is None:
+        raise Invalid(f"{what} is not a {kind} version")
+    return found
 
 
 def windows(value) -> list[int]:
@@ -186,23 +191,40 @@ def token_body(body) -> dict:
 
 
 def release_body(body) -> dict:
-    """`POST /releases` (spec §6)."""
-    obj(body, ("package", "version", "day"))
+    """`POST /releases` (spec §6, stage 2)."""
+    obj(body, ("package", "version", "day"), ("ecosystem",))
     package(body["package"])
-    version(body["version"])
+    version(body["version"], ecosystem(body))
     day(body["day"])
     return body
 
 
-def ranges(value) -> list[tuple]:
-    """1 to 10 ranges (spec §3, §7), as (introduced, fixed) pairs of numbers or None."""
+def yank_body(body) -> dict:
+    """`POST /yanks` (spec stage 2, Yanked releases): shaped as a release."""
+    return release_body(body)
+
+
+def freeze_body(body) -> dict:
+    """`POST /freezes` (spec stage 2, Freezes): `from` at least `day`, `until` at least
+    `from`."""
+    obj(body, ("deployment_id", "from", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    day(body["day"])
+    integer(body["from"], body["day"], None, "from")
+    integer(body["until"], body["from"], None, "until")
+    return body
+
+
+def ranges(value, kind: str) -> list[tuple]:
+    """1 to 10 ranges (spec §3, §7) in ecosystem `kind`, as (introduced, fixed) keys or
+    None."""
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must hold 1 to 10 ranges")
     parsed = []
     for one in value:
         obj(one, ("introduced", "fixed"), what="a range")
-        low = None if one["introduced"] is None else version(one["introduced"], "introduced")
-        high = None if one["fixed"] is None else version(one["fixed"], "fixed")
+        low = None if one["introduced"] is None else version(one["introduced"], kind, "introduced")
+        high = None if one["fixed"] is None else version(one["fixed"], kind, "fixed")
         if low is not None and high is not None and not low < high:
             raise Invalid("introduced must be older than fixed")
         parsed.append((low, high))
@@ -210,11 +232,12 @@ def ranges(value) -> list[tuple]:
 
 
 def advisory_body(body) -> dict:
-    """`POST /advisories` (spec §7)."""
-    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    """`POST /advisories` (spec §7, stage 2)."""
+    obj(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+        ("ecosystem",))
     ident(body["advisory_id"], "advisory_id")
     package(body["package"])
-    ranges(body["ranges"])
+    ranges(body["ranges"], ecosystem(body))
     integer(body["severity"], 0, 100, "severity")
     integer(body["likelihood"], 0, 1000, "likelihood")
     day(body["day"])
@@ -236,9 +259,10 @@ def scan_body(body) -> dict:
         raise Invalid("packages must be a list")
     names = set()
     for entry in body["packages"]:
-        obj(entry, ("package", "version"), what="a scanned package")
-        names.add(package(entry["package"]))
-        version(entry["version"])
+        obj(entry, ("package", "version"), ("ecosystem",), what="a scanned package")
+        kind = ecosystem(entry)
+        names.add((kind, package(entry["package"])))
+        version(entry["version"], kind)
     if len(names) != len(body["packages"]):
         raise Invalid("a package is listed twice")
     return body
@@ -267,10 +291,10 @@ def plan_body(body) -> dict:
 
 # --- query -------------------------------------------------------------------------------
 
-def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | None]:
-    """`GET /exposures`'s `limit` and `after` (spec §9). `deployment_id` is checked as an
-    id of the path, before this."""
-    for name in ("limit", "after", "deployment_id"):
+def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | None, str | None]:
+    """`GET /exposures`'s `limit`, `after` (spec §9) and `ecosystem` (stage 2).
+    `deployment_id` is checked as an id of the path, before this."""
+    for name in ("limit", "after", "deployment_id", "ecosystem"):
         if len(query.get(name, ())) > 1:
             raise Invalid(f"{name} given twice")
     limit = 100
@@ -285,4 +309,7 @@ def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | 
         if len(parts) != 2 or not all(IDENT.fullmatch(p) for p in parts):
             raise Invalid("after must be two ids joined by /")
         after = (parts[0], parts[1])
-    return limit, after
+    kind = query["ecosystem"][0] if "ecosystem" in query else None
+    if kind is not None and kind not in versions.ECOSYSTEMS:
+        raise Invalid("ecosystem is not one of plain, wren, heron, crane")
+    return limit, after, kind

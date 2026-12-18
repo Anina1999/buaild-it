@@ -54,7 +54,8 @@ class Client:
         if key is not None:
             given["Idempotency-Key"] = [f"k{next(KEYS)}" if key == "auto" else key]
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else b"")
-        return Response(*self.app.handle(method, target, lambda n: given.get(n, []), data))
+        status, text, _ = self.app.handle(method, target, lambda n: given.get(n, []), data)
+        return Response(status, text)
 
     def post(self, path: str, token: str, body, key: str = "auto", **kw) -> Response:
         """POST with a fresh key unless one is given."""
