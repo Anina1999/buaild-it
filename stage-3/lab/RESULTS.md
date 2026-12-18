@@ -39,25 +39,25 @@ is left (until 0.5 s).
 
 | seed | size, profile | start_loss (baseline) | loss (chosen) | score | broke |
 |---|---|---|---|---|---|
-| 101 | default | 214369797 | 82971060 | 61.3 | |
-| 102 | default | 335660615 | 68768298 | 79.5 | |
-| 103 | default | 170150028 | 46849135 | 72.5 | |
-| 104 | default | 154359368 | 58877548 | 61.9 | |
-| 105 | default | 450274301 | 88911581 | 80.3 | |
-| 106 | default | 232035062 | 82782541 | 64.3 | |
-| 101 | default shared | 307058522 | 83510481 | 72.8 | |
+| 101 | default | 214369797 | 83813556 | 60.9 | |
+| 102 | default | 335660615 | 68784376 | 79.5 | |
+| 103 | default | 170150028 | 46890164 | 72.4 | |
+| 104 | default | 154359368 | 59112284 | 61.7 | |
+| 105 | default | 450274301 | 89054797 | 80.2 | |
+| 106 | default | 232035062 | 82864094 | 64.3 | |
+| 101 | default shared | 307058522 | 83830715 | 72.7 | |
 | 102 | default shared | 448422297 | 62012831 | 86.2 | |
-| 103 | default shared | 266411048 | 42707801 | 84.0 | |
-| 101 | default staggered | 300307732 | 88103717 | 70.7 | |
-| 102 | default staggered | 454678755 | 70679137 | 84.5 | |
-| 103 | default staggered | 261333393 | 47700873 | 81.7 | |
-| 201 | largest | 1113503579 | 280610913 | 74.8 | |
-| 202 | largest shared | 1473537031 | 385324861 | 73.9 | |
+| 103 | default shared | 266411048 | 42791277 | 83.9 | |
+| 101 | default staggered | 300307732 | 88298337 | 70.6 | |
+| 102 | default staggered | 454678755 | 69692059 | 84.7 | |
+| 103 | default staggered | 261333393 | 47741015 | 81.7 | |
+| 201 | largest | 1113503579 | 296762570 | 73.3 | |
+| 202 | largest shared | 1473537031 | 380796745 | 74.2 | |
 
-Mean score 70.0 (6 standard), 81.0 (3 shared), 79.0 (3 staggered), 74.8 and 73.9 (largest).
+Mean score 69.8 (6 standard), 80.9 (3 shared), 79.0 (3 staggered), 73.3 and 74.2 (largest).
 Every quarter passed `audit` for both policies; on no quarter is the chosen policy's loss
 above the baseline's. Acceptance of plan U7 holds. The slowest call of the chosen policy in
-process was 0.392 s (three quarters played in parallel).
+process was 0.314 s (three quarters played in parallel).
 
 ## Stage 2 still holds (DW26)
 
@@ -83,13 +83,14 @@ slack=6 59.7, slack=10 59.7 — a plateau; slack 6 (stage 2's) was kept.
 
 ## What the earlier held-out runs found, and what changed
 
-The same seeds were played four times: the first three runs each found something, the
-fourth is the table above.
+The same seeds were played five times: the first three runs each found something; the
+fourth and fifth passed, the fifth (on the final code, where nothing in the value phase
+searches after its deadline) is the table above.
 - Third run: seed 202 (largest shared) broke rule 4 on day 179: the sweep spent its time
   on exact set searches before single moves. The sweep now adds every single move first.
 - Between runs the full-size load check (U8) made plans cheaper and bounded: estimates look
   at 3 versions for at most 0.2 s, value until 0.3 s, sets until 0.5 s, single moves until
-  0.7 s. The fourth run, with exactly these limits, is the table above.
+  0.7 s.
 
 The first held-out run used a planner whose plans answered by 0.6 s.
 - Seed 201 (largest) broke rule 4 on day 131: the deadline cut a plan before its rule-4
