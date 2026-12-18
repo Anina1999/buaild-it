@@ -177,8 +177,8 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     closing versions) for `glimpse` seconds and chosen by value until `stop` seconds (a
     group not estimated by then is left to the sweep). Whether an uncovered group has a
     set at all, when the plan has slots left, is then decided exactly, over every closing
-    release; that sweep ends at `limit` seconds, the one case where a plan could leave a
-    set out. The defaults are the lab's choice (lab/RESULTS.md)."""
+    release; it stops searching for sets at `limit` seconds and adding single moves at
+    `last` seconds, the one case where a plan could leave a set out. The defaults are the lab's choice (lab/RESULTS.md)."""
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
@@ -187,7 +187,8 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     nodes: int = 200          # partial sets a search for value may try
     glimpse: float = 0.2      # seconds after which no more groups are estimated
     stop: float = 0.35        # seconds after which choosing by value ends
-    limit: float = 0.6        # seconds after which rule 4's sweep ends (the one risk)
+    limit: float = 0.6        # seconds after which rule 4's sweep stops searching for sets
+    last: float = 0.85        # seconds after which it stops adding single moves (the one risk)
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         return Selection(self, state, day, slots).run()
@@ -245,18 +246,20 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         release, oldest first, going back to single moves after each set it adds."""
         until = self.started + self.policy.limit
         while self.plan.used < self.plan.slots:
-            if self.singles():
+            if self.singles(self.started + self.policy.last):
                 continue
             if not self.sets_until(until):
                 return
 
-    def singles(self) -> bool:
+    def singles(self, until: float) -> bool:
         """Add a single closing move for each uncovered group that has one allowed and
-        fitting; whether any was added."""
+        fitting, unless `until` passes; whether any was added."""
         added = False
         for index in sorted(self.uncovered):
             if index not in self.uncovered or self.plan.used >= self.plan.slots:
                 continue
+            if time.monotonic() > until:
+                return False
             group = self.found[index]
             fixed = self.plan.fixed(group.deployment)
             for move in self.closing_moves(index):

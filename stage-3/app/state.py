@@ -6,8 +6,8 @@ the state as it was. Operations take bodies that `validate` has already accepted
 
 History (stage 3, reading the past): accepted requests come in non-decreasing `day` order,
 so the fleet at the end of day D is what the requests with `day <= D` made. Each deployment
-keeps its settings and its scans as day-ordered lists, and each exposure the days it opened
-and closed; a read of day D bisects them.
+keeps its settings and its scans as day-ordered lists, which a read of day D bisects; every
+exposure ever opened is a span (opened, closed) in one list, which a read of day D filters.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from .catalog import Package
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))       # spec §9: severity floor, days to fix
 EXPLOITED, OVERDUE = 10, 5                             # spec §11
 BEFORE = -1                                            # the day of what the reset set up
+LATER = float("inf")                                   # the closing day of an open exposure
 CACHED_DAYS = 4                                        # past days whose exposure lists are kept
 
 
@@ -67,8 +68,6 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
         # history (stage 3): days, and what each request left
         self.setting_days, self.settings = [BEFORE], [(self.criticality, list(self.windows))]
         self.scan_days, self.scans = [BEFORE], [self.snapshot]
-        self.intervals: dict[str, list[int]] = {}      # advisory -> [opened, closed, opened, ...]
-        self._ever: list[str] | None = None
 
     @property
     def running(self) -> dict:
@@ -89,25 +88,15 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
             self._order = sorted(self.exposures)
         return self._order
 
-    def ever(self) -> list[str]:
-        """The advisory ids of every exposure the deployment ever had, in order."""
-        if self._ever is None:
-            self._ever = sorted(self.intervals)
-        return self._ever
-
     def open(self, advisory_id: str, day: int) -> None:
         """Open an exposure."""
         self.exposures[advisory_id] = day
         self._order = None
-        if advisory_id not in self.intervals:
-            self._ever = None
-        self.intervals.setdefault(advisory_id, []).append(day)
 
-    def close(self, advisory_id: str, day: int) -> None:
+    def close(self, advisory_id: str) -> None:
         """Close an exposure."""
         del self.exposures[advisory_id]
         self._order = None
-        self.intervals[advisory_id].append(day)
 
     def scanned(self, running: dict, day: int) -> None:
         """A scan: what runs from `day` on."""
@@ -120,20 +109,6 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
         """A change of criticality or windows on `day`, after it is made."""
         self.setting_days.append(day)
         self.settings.append((self.criticality, list(self.windows)))
-
-    def opened_at(self, advisory_id: str, day: int) -> int | None:
-        """The opened day of the exposure open at the end of `day`, or None."""
-        found = self.intervals.get(advisory_id)
-        if not found or found[0] > day:
-            return None
-        if len(found) <= 2:                           # opened once, maybe closed since
-            return found[0] if len(found) == 1 or found[1] > day else None
-        opens = found[0::2]
-        last = bisect.bisect_right(opens, day) - 1
-        if last < 0:
-            return None
-        closed = 2 * last + 1
-        return opens[last] if closed >= len(found) or found[closed] > day else None
 
     def at(self, day: int) -> tuple[int, list[int], Snapshot, int | None]:
         """(criticality, windows, scan snapshot, last scan day) at the end of `day`."""
@@ -213,6 +188,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.plans: dict[int, dict] = {}
         # (caller kind, key) -> (path, canonical body, status, response): spec §12
         self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
+        self.spans: list[list] = []                          # [opened, closed, deployment, advisory]
+        self.current: dict[tuple[str, str], list] = {}      # open exposure -> its span
         self._days: OrderedDict[int, list] = OrderedDict()   # past day -> its open exposures
         self._rows: dict[int, dict[int, dict]] = {}          # past day -> records built so far
 
@@ -306,7 +283,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for deployment_id in sorted(self.runs.get(advisory.key, ())):
             deployment = self.deployments[deployment_id]
             if package.mask(deployment.running[advisory.key][1]) & bit:
-                deployment.open(advisory.advisory_id, body["day"])
+                self.open(deployment, advisory.advisory_id, body["day"])
         return {"advisory": advisory.record()}
 
     def exploit(self, advisory_id: str, body: dict) -> dict:
@@ -336,10 +313,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for key, (_, version) in running.items():
             holding.update(self.packages[key].holding(version))
         for advisory_id in [a for a in deployment.exposures if a not in holding]:
-            deployment.close(advisory_id, body["day"])
+            self.close(deployment, advisory_id, body["day"])
         for advisory_id in sorted(holding):
             if advisory_id not in deployment.exposures:
-                deployment.open(advisory_id, body["day"])
+                self.open(deployment, advisory_id, body["day"])
         return {"deployment": deployment.record()}
 
     def change(self, deployment_id: str, body: dict) -> dict:
@@ -375,6 +352,20 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         plan = {"day": body["day"], "slots": body["slots"], "upgrades": upgrades}
         self.plans[body["day"]] = plan
         return {"plan": plan}
+
+    # ---- exposures and their spans (stage 3) ----
+
+    def open(self, deployment: Deployment, advisory_id: str, day: int) -> None:
+        """Open an exposure, and its span."""
+        deployment.open(advisory_id, day)
+        span = [day, LATER, deployment.deployment_id, advisory_id]
+        self.spans.append(span)
+        self.current[deployment.deployment_id, advisory_id] = span
+
+    def close(self, deployment: Deployment, advisory_id: str, day: int) -> None:
+        """Close an exposure, and its span."""
+        deployment.close(advisory_id)
+        self.current.pop((deployment.deployment_id, advisory_id))[1] = day
 
     # ---- top-level packages (stage 3) ----------------------------------------------------
 
@@ -454,16 +445,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     def open_at(self, day: int) -> list:
         """(deployment_id, advisory_id, opened day) of every exposure open at the end of a
-        past `day`, in order. A past day can no longer change, so a few are kept."""
+        past `day`, in order: the spans opened by then and not closed by then (one opened
+        and closed the same day was never open at a day's end). A past day can no longer
+        change, so a few are kept."""
         found = self._days.get(day)
         if found is None:
-            found = []
-            for deployment_id in self.order:
-                deployment = self.deployments[deployment_id]
-                for advisory_id in deployment.ever():
-                    opened = deployment.opened_at(advisory_id, day)
-                    if opened is not None:
-                        found.append((deployment_id, advisory_id, opened))
+            found = sorted((d, a, opened) for opened, closed, d, a in self.spans
+                           if opened <= day < closed)
             self._days[day] = found
             self._rows[day] = {}
             if len(self._days) > CACHED_DAYS:
