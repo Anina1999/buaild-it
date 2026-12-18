@@ -56,11 +56,16 @@ def newer(state: State, deployment: Deployment, key: tuple, fixed: Moves) -> lis
     return package.live()[package.newer_index(deployment.running[key][1]):]
 
 
+class GaveUp(Exception):
+    """A search stopped at its node budget before it could say whether a set exists."""
+
+
 def complete(state: State, deployment: Deployment, fixed: Moves, seed: Moves,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-             fits: Callable[[Moves], bool], most: int | None = None) -> Moves | None:
+             fits: Callable[[Moves], bool], most: int | None = None,
+             nodes: int | None = None) -> Moves | None:
     """A set of new moves containing `seed` that the rule allows together with `fixed` (the
     deployment's moves already in the plan) and that `fits`, with at most `most` moves; or
-    None when there is none."""
+    None when there is none. With `nodes`, `GaveUp` after that many partial sets."""
     seen: set = set()
 
     def search(chosen: Moves) -> Moves | None:
@@ -68,6 +73,8 @@ def complete(state: State, deployment: Deployment, fixed: Moves, seed: Moves,  #
         if signature in seen or (most is not None and len(chosen) > most) or not fits(chosen):
             return None
         seen.add(signature)
+        if nodes is not None and len(seen) > nodes:
+            raise GaveUp()
         problem = broken(state, deployment, {**fixed, **chosen})
         if problem is None:
             return chosen
