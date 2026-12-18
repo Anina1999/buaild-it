@@ -10,7 +10,10 @@ measures: 50-request bursts, the slow reads and the plan, export and import, and
 container's memory. Prints one line per measurement and exits 1 if a limit is missed.
 
 `spread` spreads releases and advisories over the packages; `skewed` puts nearly all of
-them on one `heron` package that every deployment runs, so its slot groups are large.
+them on one `heron` package that every deployment runs and every other heron package
+requires, so its slot groups and its sets are large. Releases carry requirements (some all
+10), and the history is played day by day: advisories, scans, a yank and a freeze every few
+days, and a plan every day, each timed; then reads of the past are measured.
 """
 from __future__ import annotations
 
@@ -135,26 +138,37 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
     else:
         releases = {p: [version(0, p[0])] for p in packages[1:]}
         releases[packages[0]] = [version(i, packages[0][0]) for i in range(2901)]
+    hot = packages[0]
+    needs = {}                                   # what each package's releases require
+    for i, (e, p) in enumerate(packages):
+        peers = [q for q in packages[:i] if q[0] == e]
+        if shape == "skewed" and e == hot[0] and (e, p) != hot:
+            chosen = [hot] + rng.sample([q for q in peers if q != hot], min(2, len(peers) - 1))
+        else:
+            chosen = rng.sample(peers, min(len(peers), 10 if rng.random() < 0.1 else rng.randint(0, 3)))
+        needs[e, p] = [{"package": q, "range": {
+            "introduced": None,
+            "fixed": None if rng.random() < 0.6 else version(len(releases[d, q]) * 3 // 4, d)}}
+            for d, q in chosen]
     for (e, p), versions in releases.items():
         for v in versions:
             assert api.call("POST", "/releases", FEED, {"ecosystem": e, "package": p, "version": v,
-                                                        "day": 0}, "auto")[0] == 201
-    hot = packages[0]
+                                                        "day": 0, "requires": needs[e, p]},
+                            "auto")[0] == 201
+    advisories: dict[int, list] = {}
     for i in range(600):
         e, p = hot if shape == "skewed" else packages[i % 100]
         ranges = []
         for _ in range(rng.randint(1, 10) if shape == "spread" else 10):
             low, high = sorted(rng.sample(range(len(releases[e, p]) + 1), 2))
             ranges.append({"introduced": version(low, e), "fixed": version(high, e)})
-        body = {"advisory_id": f"ADV-{i:04}", "ecosystem": e, "package": p, "ranges": ranges,
-                "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000),
-                "day": i * 180 // 600}
-        assert api.call("POST", "/advisories", FEED, body, "auto")[0] == 201
+        advisories.setdefault(i * 180 // 600, []).append(
+            {"advisory_id": f"ADV-{i:04}", "ecosystem": e, "package": p, "ranges": ranges,
+             "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000)})
     running = {}
     for d in deployments:
         chosen = [hot] + rng.sample(packages[1:], 29) if shape == "skewed" else rng.sample(packages, 30)
         running[d["deployment_id"]] = {p: rng.choice(releases[p]) for p in chosen}
-    day = 179
 
     def scan(deployment_id: str, scan_day: int) -> None:
         packages_run = [{"ecosystem": e, "package": p,
@@ -163,34 +177,57 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         assert api.call("POST", f"/deployments/{deployment_id}/scans", SCANNER,
                         {"day": scan_day, "packages": packages_run}, "auto")[0] == 200
 
-    for d in running:
-        scan(d, day)
-    for (e, p) in rng.sample(sorted(releases), 30):
-        assert api.call("POST", "/yanks", FEED, {"ecosystem": e, "package": p,
-                                                 "version": rng.choice(releases[e, p]), "day": day},
-                        "auto")[0] == 200
-    for d in rng.sample(deployments, 30):
-        assert api.call("POST", "/freezes", OPS, {"deployment_id": d["deployment_id"], "from": day,
-                                                  "until": day + rng.randint(0, 6), "day": day},
-                        "auto")[0] == 201
     plan_times = []
-    for _ in range(3):
-        status, plan, took = api.call("POST", "/plans", OPS, {"day": day, "slots": 18}, "auto")
+    for day in range(180):                        # a quarter of history, day by day
+        for body in advisories.get(day, ()):
+            assert api.call("POST", "/advisories", FEED, {**body, "day": day}, "auto")[0] == 201
+        moved = set(running) if day == 0 else set(rng.sample(sorted(running), 40))
+        for d in sorted(moved):
+            if day:
+                key = rng.choice(sorted(running[d]))
+                running[d][key] = rng.choice(releases[key])
+            scan(d, day)
+        if day and day % 6 == 0:
+            e, p = rng.choice(sorted(releases))
+            api.call("POST", "/yanks", FEED, {"ecosystem": e, "package": p,
+                                               "version": rng.choice(releases[e, p]), "day": day}, "auto")
+            d = rng.choice(deployments)["deployment_id"]
+            assert api.call("POST", "/freezes", OPS, {"deployment_id": d, "from": day,
+                                                      "until": day + rng.randint(0, 6), "day": day},
+                            "auto")[0] == 201
+        status, plan, took = api.call("POST", "/plans", OPS, {"day": day, "slots": 18 if day % 7 < 5 else 6},
+                                      "auto")
         assert status == 201, (status, plan)
         plan_times.append(took)
         for u in plan["plan"]["upgrades"]:
             running[u["deployment_id"]][u["ecosystem"], u["package"]] = u["version"]
-        for d in {u["deployment_id"] for u in plan["plan"]["upgrades"]}:
+        for d in sorted({u["deployment_id"] for u in plan["plan"]["upgrades"]}):
             scan(d, day + 1)
-        day += 1
+    day = 180
     return {"day": day, "deployments": deployments, "teams": teams, "plan_times": plan_times}
 
 
 def measure(api: Http, built: dict) -> None:
     """The limits, against the built state."""
     day = built["day"]
-    report("plan at full size", max(built["plan_times"]) < 0.5,
-           f"slowest of 3 plans {max(built['plan_times']):.3f} s")
+    times = sorted(built["plan_times"])
+    report("180 daily plans at full size", times[-1] < 0.5,
+           f"slowest {times[-1]:.3f} s, median {times[len(times) // 2]:.3f} s")
+    for past in (10, 90, 170):
+        status, page, took = api.call("GET", f"/exposures?limit=500&as_of={past}", OPS)
+        report(f"exposures as of day {past}, page of 500", status == 200 and took < 0.5,
+               f"{took:.3f} s, {len(page['exposures'])} rows")
+        status, page, took = api.call("GET", f"/exposures?limit=1&after=d150/ADV-0300&as_of={past}", OPS)
+        report(f"exposures as of day {past}, page of 1", status == 200 and took < 0.5, f"{took:.3f} s")
+        status, past_summary, took = api.call("GET", f"/summary?as_of={past}", OPS)
+        report(f"summary as of day {past}", status == 200 and took < 0.5, f"{took:.3f} s")
+    slowest = max(api.call("GET", f"/deployments/{d['deployment_id']}?as_of=90", OPS)[2]
+                  for d in built["deployments"])
+    report("300 deployments as of day 90", slowest < 0.5, f"slowest {slowest:.3f} s")
+    results = check_burst("50 reads of one past day", burst(
+        lambda i: api.call("GET", f"/exposures?limit=500&as_of={40 + i % 2}", OPS)), lambda r: r[0] == 200)
+    report("... they agree", len({json.dumps(r[1]) for r in results[0::2]}) == 1
+           and len({json.dumps(r[1]) for r in results[1::2]}) == 1, "")
     status, page, took = api.call("GET", "/exposures?limit=500", OPS)
     report("exposures page of 500", status == 200 and took < 0.5, f"{took:.3f} s")
     status, page, took = api.call("GET", "/exposures?limit=1&after=d150/ADV-0300", OPS)
@@ -216,7 +253,7 @@ def measure(api: Http, built: dict) -> None:
         if i % 5 == 1:
             return api.call("GET", f"/deployments/d{i:03}", f"load-team-{i % 20}")
         if i % 5 == 2:
-            return api.call("GET", "/dashboard")
+            return api.call("GET", "/dashboard" if i % 2 else f"/summary?as_of={i}", None if i % 2 else OPS)
         if i % 5 == 3:
             return api.call("POST", "/freezes", f"load-team-{i % 20}", {
                 "deployment_id": f"d{i % 20:03}", "from": day, "until": day, "day": day}, "auto")

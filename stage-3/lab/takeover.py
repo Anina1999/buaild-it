@@ -1,12 +1,14 @@
-"""Takeover of a real stage-1 service's state (plan U4), the way the harness checks it: the
-stage-1 service plays the first days of a stage-1 quarter under `world_1.World`, its export
-is imported here, and the same world plays on against this service.
+"""Takeover of a real earlier stage's service state (plan U4), the way the harness checks
+it: the previous stage's service (`stage-2/` by default, or `stage-1/`) plays the first days
+of a quarter under its own world, its export is imported here, and the same world plays on
+against this service.
 
-    python lab/takeover.py --test-dir <kickoff>/challenges/exposure/test --stage1 ../stage-1
+    python lab/takeover.py --test-dir <kickoff>/challenges/exposure/test
+    python lab/takeover.py --test-dir <kickoff>/challenges/exposure/test --from-stage 1
 
 Checks: every read equals the exporter's (plain ecosystems aside); every response the
-stage-1 service completed comes back byte for byte; the rest of the quarter passes
-`world_1.audit`; this service's own export, after a kill and restart, imports into a fresh
+earlier service completed comes back byte for byte; `as_of` is refused below the exporter's
+highest day and answered from it on; the rest of the quarter passes the world's audit; this service's own export, after a kill and restart, imports into a fresh
 reset of it and answers the same. Exits 1 if a check fails.
 """
 from __future__ import annotations
@@ -64,7 +66,8 @@ class Service:
 
 def plainless(value):
     if isinstance(value, dict):
-        return {k: plainless(v) for k, v in value.items() if not (k == "ecosystem" and v == "plain")}
+        return {k: plainless(v) for k, v in value.items()
+                if not (k == "ecosystem" and v == "plain") and k != "via"}
     if isinstance(value, list):
         return [plainless(v) for v in value]
     return value
@@ -98,32 +101,40 @@ def replays(http, world, document) -> tuple[int, list]:
 def main() -> None:  # pylint: disable=too-many-locals
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--test-dir", required=True)
-    parser.add_argument("--stage1", default=str(STAGE.parent / "stage-1"))
+    parser.add_argument("--from-stage", type=int, default=2, choices=(1, 2))
     parser.add_argument("--seed", type=int, default=11)
-    parser.add_argument("--stop", type=int, default=30, help="days the stage-1 service plays")
+    parser.add_argument("--stop", type=int, default=30, help="days the earlier service plays")
     parser.add_argument("--days", type=int, default=45)
     args = parser.parse_args()
     sys.path.insert(0, args.test_dir)
     import world_1  # pylint: disable=import-outside-toplevel
+    sim = __import__(f"world_{args.from_stage}")
     with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
-        old, new = Service(pathlib.Path(args.stage1), one), Service(STAGE, two)
+        old, new = Service(STAGE.parent / f"stage-{args.from_stage}", one), Service(STAGE, two)
         try:
-            quarter = world_1.make_quarter(args.seed, days=args.days)
+            quarter = sim.make_quarter(args.seed, days=args.days)
             previous = world_1.Http(old.base)
-            world = world_1.World(quarter, previous, 1)
+            world = sim.World(quarter, previous, args.from_stage)
             for _ in range(args.stop):
                 world.step()
             document = previous.client.get("/_test/export", timeout=10).json()
             before = reads(previous, world)
             service = world_1.Http(new.base)
             got = service.client.post("/_test/import", json=document, timeout=10)
-            check("a stage-1 export imports", got.status_code == 204, got.text[:200])
+            check(f"a stage-{args.from_stage} export imports", got.status_code == 204, got.text[:200])
+            highest = previous.get("/summary", world.ops)["day"]
+            below = service.client.get("/summary", params={"as_of": highest - 1},
+                                       headers={"Authorization": f"Bearer {world.ops}"})
+            at = service.client.get("/summary", params={"as_of": highest},
+                                    headers={"Authorization": f"Bearer {world.ops}"})
+            check(f"as_of below the exporter's highest day ({highest}) is 422, at it 200",
+                  below.status_code == 422 and at.status_code == 200)
             world.service = service
             check("every read equals the exporter's", reads(service, world) == before)
             count, differ = replays(service, world, document)
             check(f"all {count} completed responses come back byte for byte", not differ, str(differ[:3]))
             world.play()
-            world_1.audit(world)
+            sim.audit(world)
             check("the rest of the quarter plays and audits", True,
                   f"{world.result.days} days, slowest {service.slowest:.3f} s")
             mine = service.client.get("/_test/export", timeout=10).json()
