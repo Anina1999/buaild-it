@@ -2,14 +2,15 @@
 
     python lab/load.py --base http://127.0.0.1:8080 --shape spread [--container NAME]
 
-Builds the full data volume (20 teams, 300 deployments of 30 packages, 100 packages,
-3,000 releases, 600 advisories of up to 10 ranges, 180 days of traffic) in one of two
-shapes, then measures: 50-request bursts, the slow reads and the plan, export and import,
-and, given `--container`, a `docker restart --signal KILL` with reads compared after it and
-the container's memory. Prints one line per measurement and exits 1 if a limit is missed.
+Builds the full data volume (20 teams, 300 deployments of 30 packages, 100 packages in the
+four ecosystems, 3,000 releases, 600 advisories of up to 10 ranges, 180 days of traffic,
+versions scanned in other spellings, yanks and freezes) in one of two shapes, then
+measures: 50-request bursts, the slow reads and the plan, export and import, and, given
+`--container`, a `docker restart --signal KILL` with reads compared after it and the
+container's memory. Prints one line per measurement and exits 1 if a limit is missed.
 
 `spread` spreads releases and advisories over the packages; `skewed` puts nearly all of
-them on one package that every deployment runs.
+them on one `heron` package that every deployment runs, so its slot groups are large.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import time
 from urllib.parse import urlsplit
 
 FEED, SCANNER, OPS = "load-feed", "load-scanner", "load-ops"
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 FAILED: list[str] = []
 IDLE_WRITE = 0.05          # seconds: one write's latency at idle (plan U8 e)
 MEMORY = 1024              # MiB: resident memory at full size (plan U8 d)
@@ -78,7 +80,7 @@ class Http:
         if took > timeout_ok:
             FAILED.append(f"{method} {path} took {took:.3f} s")
         self.slowest = max(self.slowest, took)
-        return response.status, (json.loads(text) if text else None), took
+        return response.status, (json.loads(text) if text[:1] in (b"{", b"[") else text), took
 
 
 def report(name: str, ok: bool, detail: str) -> None:
@@ -105,8 +107,15 @@ def burst(fn, n=50):
     return results
 
 
-def version(i: int) -> str:
-    return f"{1 + i // 100}.{(i // 10) % 10}.{i % 10}"
+def version(i: int, ecosystem: str = "plain") -> str:
+    text = f"{1 + i // 100}.{(i // 10) % 10}.{i % 10}"
+    return f"{text}-1" if ecosystem == "crane" else text
+
+
+def spelled(ecosystem: str, text: str) -> str:
+    """The same version written another way."""
+    return {"plain": text, "wren": f"{text}+b1", "heron": f"{text}.0",
+            "crane": f"0:{text}"}[ecosystem]
 
 
 def build(api: Http, shape: str, rng: random.Random) -> dict:
@@ -120,23 +129,24 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         "teams": teams, "deployments": deployments, "feed_token": FEED,
         "scanner_token": SCANNER, "ops_token": OPS}, timeout_ok=10)
     assert status == 204, status
-    packages = [f"pkg{i:03}" for i in range(100)]
+    packages = [(ECOSYSTEMS[(i + 2) % 4], f"pkg{i:03}") for i in range(100)]    # pkg000 in heron
     if shape == "spread":
-        releases = {p: [version(i) for i in range(30)] for p in packages}
+        releases = {p: [version(i, p[0]) for i in range(30)] for p in packages}
     else:
-        releases = {p: [version(0)] for p in packages[1:]}
-        releases[packages[0]] = [version(i) for i in range(2901)]
-    for p, versions in releases.items():
+        releases = {p: [version(0, p[0])] for p in packages[1:]}
+        releases[packages[0]] = [version(i, packages[0][0]) for i in range(2901)]
+    for (e, p), versions in releases.items():
         for v in versions:
-            assert api.call("POST", "/releases", FEED, {"package": p, "version": v, "day": 0}, "auto")[0] == 201
+            assert api.call("POST", "/releases", FEED, {"ecosystem": e, "package": p, "version": v,
+                                                        "day": 0}, "auto")[0] == 201
     hot = packages[0]
     for i in range(600):
-        p = hot if shape == "skewed" else packages[i % 100]
+        e, p = hot if shape == "skewed" else packages[i % 100]
         ranges = []
         for _ in range(rng.randint(1, 10) if shape == "spread" else 10):
-            low, high = sorted(rng.sample(range(len(releases[p]) + 1), 2))
-            ranges.append({"introduced": version(low), "fixed": version(high)})
-        body = {"advisory_id": f"ADV-{i:04}", "package": p, "ranges": ranges,
+            low, high = sorted(rng.sample(range(len(releases[e, p]) + 1), 2))
+            ranges.append({"introduced": version(low, e), "fixed": version(high, e)})
+        body = {"advisory_id": f"ADV-{i:04}", "ecosystem": e, "package": p, "ranges": ranges,
                 "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000),
                 "day": i * 180 // 600}
         assert api.call("POST", "/advisories", FEED, body, "auto")[0] == 201
@@ -145,20 +155,33 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         chosen = [hot] + rng.sample(packages[1:], 29) if shape == "skewed" else rng.sample(packages, 30)
         running[d["deployment_id"]] = {p: rng.choice(releases[p]) for p in chosen}
     day = 179
-    for d, run in running.items():
-        assert api.call("POST", f"/deployments/{d}/scans", SCANNER, {"day": day, "packages": [
-            {"package": p, "version": v} for p, v in sorted(run.items())]}, "auto")[0] == 200
+
+    def scan(deployment_id: str, scan_day: int) -> None:
+        packages_run = [{"ecosystem": e, "package": p,
+                         "version": spelled(e, v) if rng.random() < 0.2 else v}
+                        for (e, p), v in sorted(running[deployment_id].items())]
+        assert api.call("POST", f"/deployments/{deployment_id}/scans", SCANNER,
+                        {"day": scan_day, "packages": packages_run}, "auto")[0] == 200
+
+    for d in running:
+        scan(d, day)
+    for (e, p) in rng.sample(sorted(releases), 30):
+        assert api.call("POST", "/yanks", FEED, {"ecosystem": e, "package": p,
+                                                 "version": rng.choice(releases[e, p]), "day": day},
+                        "auto")[0] == 200
+    for d in rng.sample(deployments, 30):
+        assert api.call("POST", "/freezes", OPS, {"deployment_id": d["deployment_id"], "from": day,
+                                                  "until": day + rng.randint(0, 6), "day": day},
+                        "auto")[0] == 201
     plan_times = []
     for _ in range(3):
-        status, plan, took = api.call("POST", "/plans", OPS, {"day": day, "slots": 36}, "auto")
+        status, plan, took = api.call("POST", "/plans", OPS, {"day": day, "slots": 18}, "auto")
         assert status == 201, (status, plan)
         plan_times.append(took)
         for u in plan["plan"]["upgrades"]:
-            running[u["deployment_id"]][u["package"]] = u["version"]
-            assert api.call("POST", f"/deployments/{u['deployment_id']}/scans", SCANNER, {
-                "day": day + 1, "packages": [{"package": p, "version": v}
-                                             for p, v in sorted(running[u["deployment_id"]].items())]},
-                            "auto")[0] == 200
+            running[u["deployment_id"]][u["ecosystem"], u["package"]] = u["version"]
+        for d in {u["deployment_id"] for u in plan["plan"]["upgrades"]}:
+            scan(d, day + 1)
         day += 1
     return {"day": day, "deployments": deployments, "teams": teams, "plan_times": plan_times}
 
@@ -172,6 +195,10 @@ def measure(api: Http, built: dict) -> None:
     report("exposures page of 500", status == 200 and took < 0.5, f"{took:.3f} s")
     status, page, took = api.call("GET", "/exposures?limit=1&after=d150/ADV-0300", OPS)
     report("exposures page of 1 mid-list", status == 200 and took < 0.5, f"{took:.3f} s")
+    status, page, took = api.call("GET", "/exposures?limit=500&ecosystem=crane", OPS)
+    report("exposures page of 500, one ecosystem", status == 200 and took < 0.5, f"{took:.3f} s")
+    status, page, took = api.call("GET", "/dashboard")
+    report("the dashboard page", status == 200 and took < 0.5, f"{took:.3f} s")
     status, summary, took = api.call("GET", "/summary", OPS)
     report("summary", status == 200 and took < 0.5,
            f"{took:.3f} s, {summary['open_exposures']} open exposures")
@@ -184,12 +211,34 @@ def measure(api: Http, built: dict) -> None:
            f"(limit {IDLE_WRITE * 1000:.0f} ms)")
 
     def mixed(i):
-        if i % 3 == 0:
-            return api.call("GET", "/exposures?limit=500", OPS)
-        if i % 3 == 1:
+        if i % 5 == 0:
+            return api.call("GET", "/exposures?limit=500&ecosystem=heron", OPS)
+        if i % 5 == 1:
             return api.call("GET", f"/deployments/d{i:03}", f"load-team-{i % 20}")
-        return api.call("POST", "/releases", FEED, {"package": "mixed", "version": version(i), "day": day}, "auto")
-    check_burst("50 mixed reads and writes", burst(mixed), lambda r: r[0] in (200, 201))
+        if i % 5 == 2:
+            return api.call("GET", "/dashboard")
+        if i % 5 == 3:
+            return api.call("POST", "/freezes", f"load-team-{i % 20}", {
+                "deployment_id": f"d{i % 20:03}", "from": day, "until": day, "day": day}, "auto")
+        return api.call("POST", "/releases", FEED, {"ecosystem": "wren", "package": "mixed",
+                                                    "version": version(i), "day": day}, "auto")
+    check_burst("50 mixed reads and writes (freezes, the dashboard)", burst(mixed),
+                lambda r: r[0] in (200, 201))
+    results = check_burst("50 releases of one version written two ways", burst(
+        lambda i: api.call("POST", "/releases", FEED, {"ecosystem": "heron", "package": "twice",
+                                                       "version": "1.0" if i % 2 else "1.0.0", "day": day},
+                           "auto")), lambda r: True)
+    codes = sorted(r[0] for r in results if isinstance(r, tuple))
+    report("... exactly one accepted", codes.count(201) == 1 and codes.count(409) == 49, str(codes[:3]))
+    results = check_burst("50 identical yanks", burst(
+        lambda i: api.call("POST", "/yanks", FEED, {"ecosystem": "heron", "package": "twice",
+                                                    "version": "1.0.0.0", "day": day}, "auto")), lambda r: True)
+    codes = sorted(r[0] for r in results if isinstance(r, tuple))
+    report("... exactly one yank", codes.count(200) == 1 and codes.count(409) == 49, str(codes[:3]))
+    results = check_burst("50 freezes", burst(
+        lambda i: api.call("POST", "/freezes", OPS, {"deployment_id": f"d{i:03}", "from": day + 1,
+                                                     "until": day + 2, "day": day}, "auto")),
+        lambda r: r[0] == 201)
     same = {"package": "same", "version": "1.0.0", "day": day}
     results = check_burst("50 releases of one version", burst(
         lambda i: api.call("POST", "/releases", FEED, same, "auto")), lambda r: True)
