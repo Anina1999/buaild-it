@@ -28,6 +28,7 @@ class Package:  # pylint: disable=too-many-instance-attributes
         self.advisories: list[str] = []               # advisory ids; index = bit
         self.ranges: list[list[tuple]] = []           # (introduced, fixed) keys per advisory
         self._points: list[tuple] | None = None       # cell starts after the first cell
+        self._holding: dict[tuple, list[str]] = {}    # version key -> advisory ids it is inside
         self._masks: list[int] = []
         self._live: list[tuple] | None = None         # (key, text) of live releases, oldest first
         self._live_keys: list[tuple] = []
@@ -53,6 +54,7 @@ class Package:  # pylint: disable=too-many-instance-attributes
         self.ranges.append(ranges)
         self._points = None
         self._suffix = self._distinct = None
+        self._holding = {}
         return 1 << (len(self.advisories) - 1)
 
     # ---- cells ---------------------------------------------------------------------------
@@ -90,7 +92,10 @@ class Package:  # pylint: disable=too-many-instance-attributes
 
     def holding(self, key: tuple) -> list[str]:
         """The ids of the advisories the version `key` is inside."""
-        return self.ids(self.mask(key))
+        found = self._holding.get(key)
+        if found is None:
+            found = self._holding[key] = self.ids(self.mask(key))
+        return found
 
     def ids(self, mask: int) -> list[str]:
         """The advisory ids of the bits of `mask`."""

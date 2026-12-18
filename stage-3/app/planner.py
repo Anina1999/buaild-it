@@ -173,18 +173,21 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     An unflagged advisory counts as `1 + 9 * min(1, lam * likelihood / 1000)` times its
     base weight. Each group values sets seeded by its newest `cells` distinct closing
     versions; once `budget` seconds are spent, only the newest; a search for value tries
-    at most `nodes` partial sets, and choosing by value ends at `stop` seconds. Whether an
-    uncovered group has a set at all, when the plan has slots left, is then decided
-    exactly, over every closing release; that sweep ends at `limit` seconds, the one case
-    where a plan could leave a set out. The defaults are the lab's choice
-    (lab/RESULTS.md)."""
+    at most `nodes` partial sets; groups are estimated (each by its newest `glance`
+    closing versions) for `glimpse` seconds and chosen by value until `stop` seconds (a
+    group not estimated by then is left to the sweep). Whether an uncovered group has a
+    set at all, when the plan has slots left, is then decided exactly, over every closing
+    release; that sweep ends at `limit` seconds, the one case where a plan could leave a
+    set out. The defaults are the lab's choice (lab/RESULTS.md)."""
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
+    glance: int = 3           # closing versions a group's first estimate looks at
     budget: float = 0.05
     nodes: int = 200          # partial sets a search for value may try
-    stop: float = 0.45        # seconds after which choosing by value ends
-    limit: float = 0.85       # seconds after which rule 4's sweep ends (the one risk)
+    glimpse: float = 0.2      # seconds after which no more groups are estimated
+    stop: float = 0.35        # seconds after which choosing by value ends
+    limit: float = 0.6        # seconds after which rule 4's sweep ends (the one risk)
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         return Selection(self, state, day, slots).run()
@@ -218,6 +221,8 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.sets: dict[tuple, tuple] = {}          # a seed's set (or None), and the slots used then
         # group -> (value, moves, exact, the deployment's moves then) when last valued
         self.chosen: dict[int, tuple | None] = {}
+        self.gains: dict[tuple, float] = {}         # shared slot -> positive values that use it
+        self.horizons: dict[str, int] = {}          # deployment -> days its sets are valued over
 
     def run(self) -> list[dict]:
         """Fill the plan: first by value (groups ranked by an estimate, a group's exact set
@@ -225,6 +230,9 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         then, while slots remain, rule 4's sweep adds any set that closes an uncovered
         group, until none does or `limit`."""
         for index in range(len(self.found)):
+            if time.monotonic() - self.started > self.policy.glimpse:
+                self.waiting.update(range(index, len(self.found)))    # left to the sweep
+                break
             self.evaluate(index, exact=False)
         self.drain()
         self.sweep()
@@ -275,6 +283,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         opened = self.plan.add(group.deployment, extra)
         for other in self.of_deployment[group.deployment.deployment_id]:
             if self.found[other].key in extra:
+                self.choose(other, None)
                 self.uncovered.discard(other)
         return opened
 
@@ -293,12 +302,32 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         if index not in self.uncovered:
             return
         found = self.best(index) if exact else self.estimate(index)
+        self.choose(index, None if found is None else (*found, exact, self.signature(index)))
         if found is None:
-            self.chosen[index] = None
             self.waiting.add(index)
             return
-        self.chosen[index] = (*found, exact, self.signature(index))
         self.push(index)
+
+    def choose(self, index: int, chosen: tuple | None) -> None:
+        """Record the group's chosen set, keeping each shared slot's total of the positive
+        values of the uncovered groups whose chosen set uses it."""
+        for slot, value in self.slots_of(index):
+            self.gains[slot] -= value
+        if chosen is None:
+            self.chosen.pop(index, None)
+        else:
+            self.chosen[index] = chosen
+        for slot, value in self.slots_of(index):
+            self.gains[slot] = self.gains.get(slot, 0.0) + value
+
+    def slots_of(self, index: int) -> list[tuple]:
+        """(shared slot, value) for each shared slot the group's chosen set uses, while the
+        group is uncovered and its value positive."""
+        chosen = self.chosen.get(index)
+        if chosen is None or chosen[0] <= 0 or index not in self.uncovered:
+            return []
+        return [((*key, version), chosen[0]) for key, (version, _) in chosen[1].items()
+                if key[0] != "plain"]
 
     def push(self, index: int) -> None:
         """Push the group's chosen set (or estimate), ranked by value per slot. A set that
@@ -306,21 +335,14 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         set uses that slot would gain by joining it for free."""
         value, extra, exact, _ = self.chosen[index]
         cost = self.plan.cost(extra)
-        deployment = self.found[index].deployment
         joining = 0.0
         for key, (version, _) in extra.items():
             if key[0] == "plain":
                 continue
             slot = (*key, version)
             self.users.setdefault(slot, set()).add(index)
-            if slot in self.plan.shared:
-                continue
-            for other in self.users[slot]:
-                theirs = self.chosen.get(other)
-                if other != index and other in self.uncovered and theirs is not None \
-                        and theirs[0] > 0 and self.found[other].deployment is not deployment \
-                        and theirs[1].get(key, (None,))[0] == version:
-                    joining += theirs[0]
+            if slot not in self.plan.shared:
+                joining += self.gains.get(slot, 0.0) - max(value, 0.0)
         if cost == 0 and value > 0:
             rank = (0, -value)
         elif value + joining > 0:
@@ -364,7 +386,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
 
     def estimate(self, index: int) -> tuple[float, Moves] | None:
         """(value, the single move) of the group's best closing move that fits on its own,
-        among the newest `cells` distinct closing versions; None when none fits."""
+        among the newest `glance` distinct closing versions; None when none fits."""
         group = self.found[index]
         best, tried = None, 0
         for position, mask, version, text in group.package.distinct():
@@ -377,7 +399,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
             value = self.value(group.deployment, move)
             if best is None or value > best[0]:
                 best = (value, move)
-            if tried >= self.policy.cells:
+            if tried >= self.policy.glance:
                 break
         return best
 
@@ -435,7 +457,9 @@ class Selection:  # pylint: disable=too-many-instance-attributes
 
     def value(self, deployment: Deployment, moves: Moves) -> float:
         """What carrying out `moves` saves over the horizon, net of what it opens."""
-        horizon = gap(deployment, self.day) + self.policy.slack
+        horizon = self.horizons.get(deployment.deployment_id)
+        if horizon is None:
+            horizon = self.horizons[deployment.deployment_id] = gap(deployment, self.day) + self.policy.slack
         held = self.held[deployment.deployment_id]
         total = 0.0
         for key, (version, _) in moves.items():

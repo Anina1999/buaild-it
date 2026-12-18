@@ -54,6 +54,8 @@ def obj(value, required: tuple, optional: tuple = (), what: str = "body") -> dic
     nothing else."""
     if not isinstance(value, dict):
         raise Invalid(f"{what} must be an object")
+    if all(n in value for n in required) and all(n in required or n in optional for n in value):
+        return value
     names = set(value)
     missing = [n for n in required if n not in names]
     if missing:

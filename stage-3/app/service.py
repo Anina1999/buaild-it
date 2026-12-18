@@ -213,13 +213,14 @@ class App:
             self.records.append(record)
         return status, text
 
-    def replay(self, base: str | None, records: list[str], floor: int | None) -> State:
+    def replay(self, base: str | None, records: list[str], floor: int | None,
+               parsed: list | None = None) -> State:
         """The state `base` and `records` make; `ReplayError` (or `Invalid`) when a record
         does not give back its own response. Its `as_of` floor is `floor`, or, for a
         takeover of an earlier stage (None), the highest day the records accepted."""
         state = State(validate.reset_body(json.loads(base)) if base is not None else None)
-        for text in records:
-            redo(state, validate.parse_json(text.encode()))
+        for index, text in enumerate(records):
+            redo(state, parsed[index] if parsed is not None else validate.parse_json(text.encode()))
         state.floor = state.day if floor is None else floor
         return state
 
@@ -234,8 +235,9 @@ class App:
                 base = canon(validate.reset_body(validate.parse_json(body)))
                 state, records = self.replay(base, [], 0), []
             else:
-                base, records, floor = self.imported(validate.parse_json(body))
-                state = self.replay(base, records, floor)
+                document = validate.parse_json(body)
+                base, records, floor = self.imported(document)
+                state = self.replay(base, records, floor, document["records"])
         except Exception as problem:  # pylint: disable=broad-exception-caught  # spec §13: anything else is 422
             return error(422, "validation_failed", f"{type(problem).__name__}: {problem}"[:300])
         kept = ([base] if base is not None else []) + \
@@ -321,9 +323,10 @@ def past(state: State, params: dict) -> int | None:
 
 
 def execute(state: State, who: str, key: str, path: str, name: str, ids: list[str],  # pylint: disable=too-many-arguments,too-many-positional-arguments
-            body: dict, policy: Callable) -> tuple[int, str, str | None]:
+            body: dict, policy: Callable, logged: bool = True) -> tuple[int, str, str | None]:
     """A validated keyed POST from the repeated-key check on (spec §4, §12): (status, body,
-    the log record to write, or None when nothing new is stored)."""
+    the log record to write, or None when nothing new is stored or `logged` is false, as
+    when the log is being replayed)."""
     spelled = canon(body)
     stored = state.keys.get((who, key))
     if stored is not None:
@@ -341,6 +344,8 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
     if status < 300:
         state.day = max(state.day, body["day"])
     state.keys[(who, key)] = (path, spelled, status, text)
+    if not logged:
+        return status, text, None
     return status, text, canon({"caller": who, "key": key, "path": path, "body": body,
                                 "status": status, "response": text})
 
@@ -397,8 +402,8 @@ def redo(state: State, record) -> None:
                  "package": u["package"], "version": u["version"]}
                 for u in json.loads(response)["plan"]["upgrades"]]
 
-    status, text, _ = execute(state, who, key, path, name, ids, body, logged)
-    if projection(status, text) != projection(record["status"], response):
+    status, text, _ = execute(state, who, key, path, name, ids, body, logged, False)
+    if (status, text) != (record["status"], response) and             projection(status, text) != projection(record["status"], response):
         raise ReplayError("a record does not replay to its own response")
     stored = state.keys[(who, key)]
     state.keys[(who, key)] = (*stored[:3], response)

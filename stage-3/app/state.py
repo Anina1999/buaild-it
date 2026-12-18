@@ -124,8 +124,10 @@ class Deployment:  # pylint: disable=too-many-instance-attributes
     def opened_at(self, advisory_id: str, day: int) -> int | None:
         """The opened day of the exposure open at the end of `day`, or None."""
         found = self.intervals.get(advisory_id)
-        if not found:
+        if not found or found[0] > day:
             return None
+        if len(found) <= 2:                           # opened once, maybe closed since
+            return found[0] if len(found) == 1 or found[1] > day else None
         opens = found[0::2]
         last = bisect.bisect_right(opens, day) - 1
         if last < 0:
@@ -212,6 +214,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         # (caller kind, key) -> (path, canonical body, status, response): spec §12
         self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
         self._days: OrderedDict[int, list] = OrderedDict()   # past day -> its open exposures
+        self._rows: dict[int, dict[int, dict]] = {}          # past day -> records built so far
 
     # ---- callers (spec §5) ---------------------------------------------------------------
 
@@ -462,8 +465,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     if opened is not None:
                         found.append((deployment_id, advisory_id, opened))
             self._days[day] = found
+            self._rows[day] = {}
             if len(self._days) > CACHED_DAYS:
-                self._days.popitem(last=False)
+                gone, _ = self._days.popitem(last=False)
+                self._rows.pop(gone, None)
         else:
             self._days.move_to_end(day)
         return found
@@ -474,8 +479,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         found = self.open_at(day)
         wanted = set(deployment_ids) if len(deployment_ids) != len(self.order) else None
         start = 0 if after is None else bisect.bisect_right(found, (after[0], after[1], float("inf")))
+        built = self._rows[day]                       # records of the day, as they are asked for
         rows: list[dict] = []
-        for deployment_id, advisory_id, opened in found[start:]:
+        for index in range(start, len(found)):
+            deployment_id, advisory_id, opened = found[index]
             if wanted is not None and deployment_id not in wanted:
                 continue
             advisory = self.advisories[advisory_id]
@@ -483,8 +490,11 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 continue
             if len(rows) == limit:
                 return {"exposures": rows, "has_more": True}
-            deployment = self.deployments[deployment_id]
-            rows.append(self.row(deployment, advisory, opened, deployment.at(day)[2], day))
+            row = built.get(index)
+            if row is None:
+                deployment = self.deployments[deployment_id]
+                row = built[index] = self.row(deployment, advisory, opened, deployment.at(day)[2], day)
+            rows.append(row)
         return {"exposures": rows, "has_more": False}
 
     def weight(self, deployment: Deployment, advisory_id: str, day: int) -> int:
