@@ -306,6 +306,10 @@ class Selection:  # pylint: disable=too-many-instance-attributes
 
     # ---- the heap ------------------------------------------------------------------------
 
+    def late(self) -> bool:
+        """Whether choosing by value is over (`stop`)."""
+        return time.monotonic() - self.started > self.policy.stop
+
     def signature(self, index: int) -> frozenset:
         """The moves the plan already holds for the group's deployment."""
         fixed = self.plan.fixed(self.found[index].deployment)
@@ -374,7 +378,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         """Take sets from the heap, best first. An estimate, or a set valued before its
         deployment's moves changed, is searched again and pushed back instead."""
         while self.heap:
-            if time.monotonic() - self.started > self.policy.stop:
+            if self.late():
                 self.heap.clear()                     # leave the rest of the time to rule 4
                 return
             _, _, _, stamp, index, _ = heapq.heappop(self.heap)
@@ -397,6 +401,8 @@ class Selection:  # pylint: disable=too-many-instance-attributes
                     self.push(other)
             if opened and self.plan.used < self.plan.slots:
                 for other in sorted(self.waiting & self.uncovered):
+                    if self.late():
+                        break
                     self.evaluate(other, exact=True)
 
     # ---- values --------------------------------------------------------------------------
@@ -457,6 +463,8 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         search stops at `nodes` partial sets (a seed it gave up on counts as none, the sweep
         decides it exactly), and an earlier answer is reused: a set while it still fits,
         none while the plan has used no fewer slots."""
+        if self.late():
+            return None                               # the sweep decides it now
         memo = (deployment.deployment_id, key, move[0], frozenset((k, m[0]) for k, m in fixed.items()))
         if memo in self.sets:
             found, used = self.sets[memo]
