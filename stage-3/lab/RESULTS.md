@@ -25,15 +25,15 @@ python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-4 
 ## Chosen policy
 
 `planner.Regret(slack=6, lam=0.0)`, `cells=32`, `glance=3`, `budget=0.05` s, `nodes=200`,
-`glimpse=0.2` s, `stop=0.35` s, `limit=0.6` s (the defaults in `app/planner.py`). Each group
+`glimpse=0.2` s, `stop=0.3` s, `limit=0.5` s, `last=0.7` s (the defaults in `app/planner.py`). Each group
 (a windowed, unfrozen deployment and a package with a closable exposure) is ranked by an
 estimate (its best single move among its newest 3 closing versions); when it reaches the top
 of the heap its sets are searched (`bundles.complete`, each search for value stopped at 200
 partial sets) and valued over the deployment's next unfrozen window plus 6 days, net of what
 the new versions open. A set that opens a shared slot also counts what other deployments
-gain by joining it free. Choosing by value ends at 0.35 s; then, while slots remain, rule
-4's sweep adds every allowed single closing move (never cut short), then exact sets while
-time is left, ending at 0.6 s.
+gain by joining it free. Choosing by value ends at 0.3 s; then, while slots remain, rule
+4's sweep adds every allowed single closing move (until 0.7 s), then exact sets while time
+is left (until 0.5 s).
 
 ## Held-out quarters (not used for tuning)
 

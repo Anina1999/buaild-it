@@ -186,9 +186,9 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     budget: float = 0.05
     nodes: int = 200          # partial sets a search for value may try
     glimpse: float = 0.2      # seconds after which no more groups are estimated
-    stop: float = 0.35        # seconds after which choosing by value ends
-    limit: float = 0.6        # seconds after which rule 4's sweep stops searching for sets
-    last: float = 0.85        # seconds after which it stops adding single moves (the one risk)
+    stop: float = 0.3         # seconds after which choosing by value ends
+    limit: float = 0.5        # seconds after which rule 4's sweep stops searching for sets
+    last: float = 0.7         # seconds after which it stops adding single moves (the one risk)
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         return Selection(self, state, day, slots).run()
@@ -466,7 +466,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
                 return None
         try:
             found = complete(self.state, deployment, fixed, {key: move}, self.plan.fits,
-                             nodes=self.policy.nodes)
+                             nodes=self.policy.nodes, until=self.started + self.policy.stop)
         except GaveUp:
             found = None
         self.sets[memo] = (found, self.plan.used)
