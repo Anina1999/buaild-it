@@ -3,8 +3,12 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
+from app import store
 from app.service import App, canon, digest
 from app.store import NAME
 from tests.helpers import FEED, OPS, SCANNER, Client, ServiceCase, advisory, fleet, scan
@@ -97,6 +101,41 @@ class Restart(ServiceCase):
                 finally:
                     app.log.close()
         self.app = App(self.folder.name)
+
+
+class GroupCommit(ServiceCase):
+    def test_a_burst_of_writes_shares_fsyncs_and_survives_a_restart(self):
+        calls, real = [], os.fsync
+
+        def slow(fd):
+            calls.append(fd)
+            time.sleep(0.02)
+            real(fd)
+
+        def write(i):
+            barrier.wait()
+            response = self.client.post("/releases", FEED, {"package": "burst", "version": f"1.{i}.0",
+                                                            "day": 0}, key=f"b{i}")
+            answers[i] = (response.status, response.text)
+
+        barrier, answers = threading.Barrier(50), [None] * 50
+        with mock.patch.object(store.os, "fsync", slow):
+            started = time.monotonic()
+            threads = [threading.Thread(target=write, args=(i,)) for i in range(50)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            took = time.monotonic() - started
+        self.assertEqual({a[0] for a in answers}, {201})
+        self.assertLess(len(calls), 25, "fsyncs were not shared")
+        self.assertLess(took, 50 * 0.02)
+        self.assertEqual(self.app.log.durable, self.app.log.written)
+        self.restart()
+        for i in range(50):
+            again = self.client.post("/releases", FEED, {"package": "burst", "version": f"1.{i}.0",
+                                                         "day": 0}, key=f"b{i}")
+            self.assertEqual((again.status, again.text), answers[i])
 
 
 class Transfer(ServiceCase):

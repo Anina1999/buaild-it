@@ -95,41 +95,37 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
-    budget: float = 0.1
+    budget: float = 0.05
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         started = time.monotonic()
-        factors: dict[str, tuple[float, int]] = {}     # advisory -> (severity x exploit, band)
+        tables: dict = {}
         scored = []
         for group in groups(state, day):
             tries = self.cells if time.monotonic() - started < self.budget else 1
-            value, text = self.best(state, group, day, tries, factors)
+            value, text = self.best(state, group, day, tries, tables)
             scored.append((-value, group.deployment.deployment_id, group.package.name,
                            upgrade(group, text)))
         scored.sort(key=lambda row: row[:3])
         return ordered([row[3] for row in scored[:slots]])
 
     def best(self, state: State, group: Group, day: int, tries: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-             factors: dict) -> tuple[float, str]:
-        """The best closing upgrade of `group` and what it is worth."""
+             tables: dict) -> tuple[float, str]:
+        """The best closing upgrade of `group` and what it is worth. `tables` caches, for
+        one plan, each package's per-advisory factors and new-exposure costs."""
         deployment, package = group.deployment, group.package
         horizon = gap(deployment.windows, day) + self.slack
-        costs: dict[int, float] = {}
-
-        def cost(index: int) -> float:
-            found = costs.get(index)
-            if found is None:
-                advisory_id = package.advisories[index]
-                factor = factors.get(advisory_id)
-                if factor is None:
-                    advisory = state.advisories[advisory_id]
-                    factor = factors[advisory_id] = (
-                        advisory.severity * self.exploit(advisory, day),
-                        fix_by(0, advisory.severity))
-                opened = deployment.exposures.get(advisory_id, day)
-                found = costs[index] = deployment.criticality * factor[0]                     * days(horizon, opened + factor[1] - day)
-            return found
-
+        factor, band = self.factors(state, package, day, tables)
+        fresh = tables.get((package.name, horizon))
+        if fresh is None:      # an exposure the upgrade would open today, per unit of criticality
+            fresh = tables[package.name, horizon] = [
+                f * days(horizon, b) for f, b in zip(factor, band)]
+        criticality = deployment.criticality
+        held = [0.0] * len(factor)        # what each exposure held now costs if left open
+        for index in bits(group.held):
+            opened = deployment.exposures[package.advisories[index]]
+            held[index] = criticality * factor[index] * days(horizon, opened + band[index] - day)
+        held_cost, fresh_cost = held.__getitem__, fresh.__getitem__
         best, chosen, tried = None, None, 0
         for index, mask, text in package.distinct():
             if index < group.start:
@@ -138,12 +134,24 @@ class Regret:  # pylint: disable=too-many-instance-attributes
             if not closes:
                 continue
             tried += 1
-            value = sum(map(cost, bits(closes))) - sum(map(cost, bits(mask & ~group.held)))
+            value = sum(map(held_cost, bits(closes)))                 - criticality * sum(map(fresh_cost, bits(mask & ~group.held)))
             if best is None or value > best:
                 best, chosen = value, text
             if tried >= tries:
                 break
         return best, chosen
+
+    def factors(self, state: State, package: Package, day: int,
+                tables: dict) -> tuple[list[float], list[int]]:
+        """Per advisory of `package` (by bit): severity times the exploit factor, and the
+        days from opening to the fix-by day."""
+        found = tables.get(package.name)
+        if found is None:
+            advisories = [state.advisories[a] for a in package.advisories]
+            found = tables[package.name] = (
+                [a.severity * self.exploit(a, day) for a in advisories],
+                [fix_by(0, a.severity) for a in advisories])
+        return found
 
     def exploit(self, advisory, day: int) -> float:
         """The factor an advisory's exploitation is expected to put on its weight."""
@@ -164,12 +172,13 @@ def days(horizon: int, until_due: int) -> int:
     return horizon + (OVERDUE - 1) * late
 
 
-def bits(mask: int):
-    """The indices of the set bits of `mask`."""
-    while mask:
-        low = mask & -mask
-        yield low.bit_length() - 1
-        mask ^= low
+BYTE_BITS = [tuple(i for i in range(8) if value >> i & 1) for value in range(256)]
+
+
+def bits(mask: int) -> list[int]:
+    """The indices of the set bits of `mask` (a non-negative int)."""
+    data = mask.to_bytes((mask.bit_length() + 7) // 8, "little")
+    return [8 * k + i for k, value in enumerate(data) if value for i in BYTE_BITS[value]]
 
 
 POLICY = Regret()

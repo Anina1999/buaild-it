@@ -19,10 +19,12 @@ python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-6 
 ## Chosen policy
 
 `planner.Regret(slack=6, lam=0.0)` (the defaults in `app/planner.py`, `POLICY`), with
-`cells=32` and `budget=0.1` s. The plan started the budget at 0.4 s; the full-size load
-check (U8) lowered it, because a skewed state took 0.67 s per plan at 0.4 and about 0.2 s
-at 0.1 (in process). Plans of the generator's quarters take under 0.05 s and never reach
-it. Each candidate (deployment, package) gets the version whose upgrade saves the most
+`cells=32` and `budget=0.05` s. The plan started the budget at 0.4 s; the full-size load
+check (U8) and review finding R1 lowered it, and the per-plan cost tables were added: a
+skewed full-size state took 0.67 s per plan at 0.4 and about 0.1–0.15 s now (in process).
+Plans of the generator's quarters take under 0.05 s, and the losses below were re-checked
+unchanged after each of these changes (seeds 101, 104, 108, 201).
+Each candidate (deployment, package) gets the version whose upgrade saves the most
 weighted loss over the days until the deployment's next window plus 6, net of any
 exposure the new version would open; groups are taken best first.
 `lam=0` means an unflagged advisory's `likelihood` is not used.

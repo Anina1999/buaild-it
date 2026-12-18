@@ -4,7 +4,9 @@ request (spec §4–§13).
 Every request runs under one lock. A request is checked in the order of spec §4: the
 token, what the caller may do, the ids in the path, the body, a repeated key, `stale_time`,
 then the state the request needs. Every response from the repeated-key check on is stored
-under the caller's key and written to the log before it is sent.
+under the caller's key and written to the log. The fsync happens after the lock is let go
+(group commit, `store.Log.wait`), and no response is sent before every record written up
+to the moment it was made is durable: an answer never rests on a change a kill could undo.
 """
 from __future__ import annotations
 
@@ -119,7 +121,9 @@ class App:
             if segments == ["health"]:
                 return 200, dumps({"status": "ok"})
             with self.lock:
-                return self.testing(segments[1], body)
+                answer, upto = self.testing(segments[1], body), self.log.mark()
+            self.durable(upto)
+            return answer
         found = match(segments)
         if not found:
             return error(404, "not_found", "no such endpoint")
@@ -128,7 +132,19 @@ class App:
             return error(405, "method_not_allowed", "method not allowed")
         name, route, ids = chosen[0]
         with self.lock:
-            return self.call(name, route, ids, path, query, headers, body)
+            answer = self.call(name, route, ids, path, query, headers, body)
+            upto = self.log.mark()
+        self.durable(upto)
+        return answer
+
+    def durable(self, upto: int) -> None:
+        """Wait until the log is durable up to record `upto`."""
+        try:
+            self.log.wait(upto)
+        except OSError as failure:
+            # The state holds changes the disk may not: never answer from it.
+            print(f"log fsync failed: {failure}", file=sys.stderr, flush=True)
+            os._exit(70)
 
     def call(self, name: str, route: Route, ids: list[str], path: str, query: str,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
              headers: Callable[[str], list[str]], body: bytes) -> tuple[int, str]:
@@ -160,7 +176,7 @@ class App:
             except OSError as failure:
                 # The state holds a change the log does not: never answer from it.
                 print(f"log write failed: {failure}", file=sys.stderr, flush=True)
-                os._exit(70)
+                os._exit(70)  # pylint: disable=protected-access
             self.records.append(record)
         return status, text
 

@@ -25,6 +25,16 @@ from urllib.parse import urlsplit
 
 FEED, SCANNER, OPS = "load-feed", "load-scanner", "load-ops"
 FAILED: list[str] = []
+IDLE_WRITE = 0.05          # seconds: one write's latency at idle (plan U8 e)
+MEMORY = 1024              # MiB: resident memory at full size (plan U8 d)
+UNITS = {"B": 1 / 2 ** 20, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}
+
+
+def mebibytes(text: str) -> float:
+    """`docker stats` memory, such as `47.5MiB`, in MiB."""
+    text = text.strip()
+    unit = next(u for u in ("KiB", "MiB", "GiB", "B") if text.endswith(u))
+    return float(text[:-len(unit)]) * UNITS[unit]
 
 
 class Http:
@@ -169,7 +179,9 @@ def measure(api: Http, built: dict) -> None:
     report("deployment record of 30 packages", status == 200 and took < 0.5, f"{took:.3f} s")
     times = [api.call("POST", "/releases", FEED, {"package": "idle", "version": version(i),
                                                   "day": day}, "auto")[2] for i in range(20)]
-    report("one write at idle (fsync)", True, f"median {sorted(times)[10] * 1000:.1f} ms")
+    median = sorted(times)[10]
+    report("one write at idle (fsync)", median < IDLE_WRITE, f"median {median * 1000:.1f} ms "
+           f"(limit {IDLE_WRITE * 1000:.0f} ms)")
 
     def mixed(i):
         if i % 3 == 0:
@@ -222,7 +234,9 @@ def restart(api: Http, container: str) -> None:
     """docker restart --signal KILL, then reads must equal and memory stays low."""
     stats = subprocess.run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", container],
                            capture_output=True, text=True, check=False).stdout.strip()
-    report("memory at full size", True, stats)
+    used = mebibytes(stats.split("/")[0]) if stats else None
+    report("memory at full size", used is not None and used < MEMORY,
+           f"{stats or 'docker stats gave nothing'} (limit {MEMORY} MiB)")
     before = {path: api.call("GET", path, OPS, timeout_ok=10)[1]
               for path in ("/summary", "/exposures?limit=500", "/deployments/d042", "/_test/export")}
     started = time.monotonic()
