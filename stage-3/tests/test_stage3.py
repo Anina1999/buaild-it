@@ -437,7 +437,7 @@ class Takeover(ServiceCase):
         c.post("/releases", FEED, {"ecosystem": "heron", "package": "libz", "version": "1.0.0", "day": 9})
         document = json.loads(c.send("GET", "/_test/export").text)
         records = []
-        for record in document["records"]:
+        for record in map(json.loads, document["records"]):
             response = json.dumps(strip(json.loads(record["response"])), separators=(",", ":"))
             records.append(canon({**record, "response": response}))
         base = canon(document["base"])

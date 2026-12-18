@@ -296,28 +296,46 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     # ---- deployments (spec §8) -----------------------------------------------------------
 
-    def scan(self, deployment_id: str, body: dict) -> dict:
+    def scan(self, deployment_id: str, body: dict, answer: bool = True) -> dict | None:
         """`POST /deployments/{id}/scans`: what the deployment runs from now on, as the scan
-        writes it, and the exposures that follow from it (spec §1 rules 1 and 2, §9)."""
+        writes it, and the exposures that follow from it (spec §1 rules 1 and 2, §9). A
+        replay that keeps the logged answer asks for none (`answer`)."""
+        deployment = self.deployments[deployment_id]
+        before = deployment.running
         running = {}
         for entry in body["packages"]:
-            package, version = self.released(entry)
-            running[package.ecosystem, package.name] = (entry["version"], version)
-        deployment = self.deployments[deployment_id]
-        for key in deployment.running:
-            self.runs[key].discard(deployment_id)
+            key = (entry.get("ecosystem", "plain"), entry["package"])
+            was = before.get(key)
+            if was is not None and was[0] == entry["version"]:
+                running[key] = was                    # the same release, already resolved
+            else:
+                package, version = self.released(entry)
+                running[key] = (entry["version"], version)
+        for key in before:
+            if key not in running:
+                self.runs[key].discard(deployment_id)
         for key in running:
-            self.runs.setdefault(key, set()).add(deployment_id)
+            if key not in before:
+                self.runs.setdefault(key, set()).add(deployment_id)
         deployment.scanned(running, body["day"])
-        holding = set()
-        for key, (_, version) in running.items():
-            holding.update(self.packages[key].holding(version))
-        for advisory_id in [a for a in deployment.exposures if a not in holding]:
-            self.close(deployment, advisory_id, body["day"])
-        for advisory_id in sorted(holding):
+        # The exposures held are those of the packages run (an advisory names one package):
+        # only the packages whose version changed can open or close one.
+        leaving, coming = set(), set()
+        for key in before.keys() | running.keys():
+            old, new = before.get(key), running.get(key)
+            if old is not None and new is not None and old[1] == new[1]:
+                continue
+            if old is not None:
+                leaving.update(self.packages[key].holding(old[1]))
+            if new is not None:
+                coming.update(self.packages[key].holding(new[1]))
+        for advisory_id in sorted(leaving - coming):
+            if advisory_id in deployment.exposures:
+                self.close(deployment, advisory_id, body["day"])
+        for advisory_id in sorted(coming):
             if advisory_id not in deployment.exposures:
                 self.open(deployment, advisory_id, body["day"])
-        return {"deployment": deployment.record()}
+        return {"deployment": deployment.record()} if answer else None
 
     def change(self, deployment_id: str, body: dict) -> dict:
         """`POST /deployments/{id}/changes`."""

@@ -140,7 +140,7 @@ class App:
         if len(records) > 1 and records[1].startswith(FLOOR):
             self.floor = json.loads(records.pop(1))["floor"]
         self.records: list[str] = records[1:]
-        self.state = self.replay(self.base, self.records, self.floor)
+        self.state = self.replay(self.base, self.records, self.floor, trusted=True)   # its own log
         gc.freeze()
 
     # ---- the entry point -----------------------------------------------------------------
@@ -220,14 +220,22 @@ class App:
                 gc.freeze()
         return status, text
 
-    def replay(self, base: str | None, records: list[str], floor: int | None,
-               parsed: list | None = None) -> State:
+    def replay(self, base: str | None, records: list[str], floor: int | None,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+               parsed: list | None = None, trusted: bool = False) -> State:
         """The state `base` and `records` make; `ReplayError` (or `Invalid`) when a record
-        does not give back its own response. Its `as_of` floor is `floor`, or, for a
-        takeover of an earlier stage (None), the highest day the records accepted."""
+        does not give back its own response (unless `trusted`, see `redo`). Its `as_of`
+        floor is `floor`, or, for a takeover of an earlier stage (None), the highest day
+        the records accepted."""
         state = State(validate.reset_body(json.loads(base)) if base is not None else None)
-        for index, text in enumerate(records):
-            redo(state, parsed[index] if parsed is not None else validate.parse_json(text.encode()))
+        collecting = gc.isenabled()
+        gc.disable()                  # a replay only builds what lives on; no garbage to find
+        try:
+            for index, text in enumerate(records):
+                record = parsed[index] if parsed is not None else                     json.loads(text) if trusted else validate.parse_json(text.encode())
+                redo(state, record, trusted)
+        finally:
+            if collecting:
+                gc.enable()
         state.floor = state.day if floor is None else floor
         return state
 
@@ -242,9 +250,11 @@ class App:
                 base = canon(validate.reset_body(validate.parse_json(body)))
                 state, records = self.replay(base, [], 0), []
             else:
-                document = validate.parse_json(body)
+                document = json.loads(body)
                 base, records, floor = self.imported(document)
-                state = self.replay(base, records, floor, document["records"])
+                state = self.replay(base, records, floor,
+                                    document["records"] if floor is None else None,
+                                    trusted=floor is not None)   # its own format, digest checked
         except Exception as problem:  # pylint: disable=broad-exception-caught  # spec §13: anything else is 422
             return error(422, "validation_failed", f"{type(problem).__name__}: {problem}"[:300])
         kept = ([base] if base is not None else []) + \
@@ -256,9 +266,11 @@ class App:
         return 204, ""
 
     def export(self) -> str:
-        """The state as a document `POST /_test/import` takes."""
+        """The state as a document `POST /_test/import` takes. From stage 3 on each record
+        is the text of the log's record (a JSON string), so an import can check the digest
+        and write the log without spelling every record again."""
         return (f'{{"format":"{FORMAT}","base":{self.base or "null"},"floor":{self.floor},'
-                f'"records":[{",".join(self.records)}],'
+                f'"records":[{",".join(map(json.dumps, self.records))}],'
                 f'"digest":"{digest(self.base, self.records, self.floor)}"}}')
 
     @staticmethod
@@ -276,7 +288,12 @@ class App:
         elif "floor" in document:
             raise Invalid("an earlier stage's document has no floor")
         base = None if document["base"] is None else canon(document["base"])
-        records = [canon(r) for r in document["records"]]
+        if floor is None:
+            records = [canon(r) for r in document["records"]]
+        elif all(isinstance(r, str) for r in document["records"]):
+            records = document["records"]
+        else:
+            raise Invalid("a record is not a record's text")
         if base is None and records:
             raise Invalid("records without a reset")
         if document["digest"] != digest(base, records, floor):
@@ -339,7 +356,7 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
     spelled = canon(body)
     stored = state.keys.get((who, key))
     if stored is not None:
-        if stored[0] == path and stored[1] == spelled:
+        if stored[0] == path and spelled_as(stored[1]) == spelled:
             return stored[2], stored[3], None
         return (*error(409, "idempotency_key_reuse",
                        "this key was used with another body or path"), None)
@@ -357,6 +374,12 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
         return status, text, None
     return status, text, canon({"caller": who, "key": key, "path": path, "body": body,
                                 "status": status, "response": text})
+
+
+def spelled_as(body) -> str:
+    """A stored body's canonical text: replay stores the body and spells it only when its
+    key is repeated."""
+    return body if isinstance(body, str) else canon(body)
 
 
 def apply(state: State, who: str, name: str, ids: list[str], body: dict,  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
@@ -383,10 +406,14 @@ def apply(state: State, who: str, name: str, ids: list[str], body: dict,  # pyli
     return state.plan(body, policy(state, body["day"], body["slots"]))
 
 
-def redo(state: State, record) -> None:
+def redo(state: State, record, trusted: bool = False) -> None:
     """Apply one logged request to `state` again and check it answers as it did. A record of
-    a stage-1 service replays to the same answer but for `"ecosystem": "plain"` members
-    (`projection`); the logged answer, not the replayed one, is what a repeat returns."""
+    an earlier stage replays to the same answer but for what that stage never wrote
+    (`projection`); the logged answer, not the replayed one, is what a repeat returns.
+
+    A `trusted` record is this service's own (its log, or a document whose digest it
+    checked): its body is not validated again and its answer not rendered again; a refusal,
+    which changed nothing, only takes its key."""
     validate.obj(record, ("caller", "key", "path", "body", "status", "response"),
                  what="a record")
     path, response, who = record["path"], record["response"], record["caller"]
@@ -401,7 +428,7 @@ def redo(state: State, record) -> None:
     name, route, ids = found[0]
     if unknown_ids(state, name, ids, who, {}):
         raise ReplayError("a record names an unknown id")
-    body = route.body(record["body"])
+    body = record["body"] if trusted else route.body(record["body"])
     key = validate.idempotency_key([record["key"]] if isinstance(record["key"], str) else [])
     if (who, key) in state.keys:
         raise ReplayError("a record repeats a key")
@@ -411,6 +438,16 @@ def redo(state: State, record) -> None:
                  "package": u["package"], "version": u["version"]}
                 for u in json.loads(response)["plan"]["upgrades"]]
 
+    if trusted:
+        status = record["status"]
+        if status < 300:
+            if name == "scan":
+                state.scan(ids[0], body, answer=False)     # the most frequent record by far
+            else:
+                apply(state, who, name, ids, body, logged)
+            state.day = max(state.day, body["day"])
+        state.keys[(who, key)] = (path, body, status, response)    # spelled when repeated
+        return
     status, text, _ = execute(state, who, key, path, name, ids, body, logged, False)
     if (status, text) != (record["status"], response) and             projection(status, text) != projection(record["status"], response):
         raise ReplayError("a record does not replay to its own response")

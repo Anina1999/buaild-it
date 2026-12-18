@@ -168,11 +168,12 @@ class Transfer(ServiceCase):
         c = self.client
         document = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        changed = json.loads(json.dumps(document))
-        changed["records"][0]["body"]["version"] = "1.9.9"
+        records = [json.loads(r) for r in document["records"]]      # each is a record's text
+        first = {**records[0], "body": {**records[0]["body"], "version": "1.9.9"}}
+        changed = dict(document, records=[canon(first), *document["records"][1:]])
         flipped = dict(document, digest="0" * 64)
-        unknown = json.loads(json.dumps(document))
-        unknown["records"].append({**unknown["records"][-1], "path": "/nothing", "key": "zz"})
+        unknown = dict(document, records=[*document["records"], canon(
+            {**records[-1], "path": "/nothing", "key": "zz"})])
         for raw in (b"{}", b"[]", b"null", json.dumps(flipped).encode(), json.dumps(changed).encode(),
                     json.dumps(unknown).encode(), before.encode()[:-5], b"[" * 100000,
                     json.dumps({**document, "extra": 1}).encode(),
@@ -182,14 +183,19 @@ class Transfer(ServiceCase):
         self.restart()
         self.assertEqual(self.client.send("GET", "/_test/export").text, before)
 
-    def test_a_recomputed_digest_does_not_pass_a_changed_record(self):
+    def test_a_recomputed_digest_does_not_pass_a_changed_record_of_an_earlier_stage(self):
+        """An earlier stage's document is replayed and every answer compared, so a changed
+        answer is refused even when the digest is recomputed. (This service's own format is
+        trusted on its digest: its records are not answered again on import.)"""
         busy(self)
         c = self.client
-        document = json.loads(c.send("GET", "/_test/export").text)
+        own = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        document["records"][2]["response"] = document["records"][2]["response"].replace("201", "202")
-        document["records"][3]["status"] = 200
-        document["digest"] = digest(canon(document["base"]), [canon(r) for r in document["records"]])
+        records = [json.loads(r) for r in own["records"]]
+        changed = next(r for r in records if '"version":"' in r["response"])
+        changed["response"] = changed["response"].replace('"version":"', '"version":"9', 1)
+        document = {"format": "exposure-state/2", "base": own["base"], "records": records}
+        document["digest"] = digest(canon(document["base"]), [canon(r) for r in records])
         self.refused(c.send("POST", "/_test/import", raw=json.dumps(document).encode()), 422,
                      "validation_failed")
         self.assertEqual(c.send("GET", "/_test/export").text, before)
