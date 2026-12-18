@@ -14,6 +14,7 @@ mends, depth first, reaches every allowed set that contains the seed.
 """
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 from .state import Deployment, State, inside
@@ -62,10 +63,11 @@ class GaveUp(Exception):
 
 def complete(state: State, deployment: Deployment, fixed: Moves, seed: Moves,  # pylint: disable=too-many-arguments,too-many-positional-arguments
              fits: Callable[[Moves], bool], most: int | None = None,
-             nodes: int | None = None) -> Moves | None:
+             nodes: int | None = None, until: float | None = None) -> Moves | None:
     """A set of new moves containing `seed` that the rule allows together with `fixed` (the
     deployment's moves already in the plan) and that `fits`, with at most `most` moves; or
-    None when there is none. With `nodes`, `GaveUp` after that many partial sets."""
+    None when there is none. `GaveUp` after `nodes` partial sets, or past the monotonic
+    time `until`."""
     seen: set = set()
 
     def search(chosen: Moves) -> Moves | None:
@@ -73,7 +75,7 @@ def complete(state: State, deployment: Deployment, fixed: Moves, seed: Moves,  #
         if signature in seen or (most is not None and len(chosen) > most) or not fits(chosen):
             return None
         seen.add(signature)
-        if nodes is not None and len(seen) > nodes:
+        if (nodes is not None and len(seen) > nodes) or (until is not None and time.monotonic() > until):
             raise GaveUp()
         problem = broken(state, deployment, {**fixed, **chosen})
         if problem is None:

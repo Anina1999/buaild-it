@@ -173,16 +173,18 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     An unflagged advisory counts as `1 + 9 * min(1, lam * likelihood / 1000)` times its
     base weight. Each group values sets seeded by its newest `cells` distinct closing
     versions; once `budget` seconds are spent, only the newest; a search for value tries
-    at most `nodes` partial sets. Whether an uncovered group has a set at all, when the
-    plan has slots left, is decided exactly, over every closing release; that sweep stops
-    only after `stop` seconds, the one case where a plan could leave a set out. The
-    defaults are the lab's choice (lab/RESULTS.md)."""
+    at most `nodes` partial sets, and choosing by value ends at `stop` seconds. Whether an
+    uncovered group has a set at all, when the plan has slots left, is then decided
+    exactly, over every closing release; that sweep ends at `limit` seconds, the one case
+    where a plan could leave a set out. The defaults are the lab's choice
+    (lab/RESULTS.md)."""
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
     budget: float = 0.05
     nodes: int = 200          # partial sets a search for value may try
-    stop: float = 0.6         # seconds after which a plan answers with what it has chosen
+    stop: float = 0.45        # seconds after which choosing by value ends
+    limit: float = 0.85       # seconds after which rule 4's sweep ends (the one risk)
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         return Selection(self, state, day, slots).run()
@@ -214,28 +216,67 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.fresh: dict[tuple, list] = {}
         self.held = {d: held_masks(state, state.deployments[d]) for d in self.of_deployment}
         self.sets: dict[tuple, tuple] = {}          # a seed's set (or None), and the slots used then
-        self.exact = False                          # whether searches run to the end
         # group -> (value, moves, exact, the deployment's moves then) when last valued
         self.chosen: dict[int, tuple | None] = {}
 
     def run(self) -> list[dict]:
-        """Fill the plan. Groups are ranked first by an estimate (their best single move);
-        a group's exact set is searched when it reaches the top of the heap. When the heap
-        is empty and slots remain, every uncovered group is searched exactly, and the plan
-        is done only when none has a set that fits (rule 4)."""
+        """Fill the plan: first by value (groups ranked by an estimate, a group's exact set
+        searched when it reaches the top of the heap) until the heap is empty or `stop`;
+        then, while slots remain, rule 4's sweep adds any set that closes an uncovered
+        group, until none does or `limit`."""
         for index in range(len(self.found)):
             self.evaluate(index, exact=False)
-        while self.heap:
-            self.drain()
-            if self.plan.used >= self.plan.slots:     # a full plan owes rule 4 nothing
-                break
-            self.exact = True                         # rule 4: search every seed to the end
-            for index in sorted(self.uncovered):
-                if time.monotonic() - self.started > self.policy.stop:
-                    return self.plan.upgrades()
-                self.evaluate(index, exact=True)
-            self.exact = False
+        self.drain()
+        self.sweep()
         return self.plan.upgrades()
+
+    def sweep(self) -> None:
+        """Rule 4: while the plan has slots left, add, for each uncovered group in order, a
+        set that closes it, whatever its value: a single move when one is allowed, else the
+        first set the exact search finds over every closing release, oldest first."""
+        until = self.started + self.policy.limit
+        while self.plan.used < self.plan.slots:
+            added = False
+            for index in sorted(self.uncovered):
+                if index not in self.uncovered:
+                    continue
+                if time.monotonic() > until:
+                    return
+                found = self.closing(index, until)
+                if found is not None:
+                    self.take(index, found)
+                    added = True
+                    if self.plan.used >= self.plan.slots:
+                        return
+            if not added:
+                return
+
+    def closing(self, index: int, until: float) -> Moves | None:
+        """A set that closes the group and fits, or None (exact unless `until` passes)."""
+        group = self.found[index]
+        deployment, fixed = group.deployment, self.plan.fixed(group.deployment)
+        moves = [{group.key: move} for move in group.package.live()[group.start:]
+                 if group.held & ~group.package.mask(move[0]) and self.plan.fits({group.key: move})]
+        for move in moves:
+            if broken(self.state, deployment, {**fixed, **move}) is None:
+                return move
+        for move in moves:
+            try:
+                found = complete(self.state, deployment, fixed, move, self.plan.fits, until=until)
+            except GaveUp:
+                return None
+            if found is not None:
+                return found
+        return None
+
+    def take(self, index: int, extra: Moves) -> set[tuple]:
+        """Add the group's set to the plan; the shared slots it opened."""
+        group = self.found[index]
+        opened = self.plan.add(group.deployment, extra)
+        for other in self.of_deployment[group.deployment.deployment_id]:
+            if self.found[other].key in extra:
+                self.uncovered.discard(other)
+        return opened
 
     # ---- the heap ------------------------------------------------------------------------
 
@@ -260,16 +301,30 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.push(index)
 
     def push(self, index: int) -> None:
-        """Push the group's chosen set (or estimate), ranked by value per slot."""
+        """Push the group's chosen set (or estimate), ranked by value per slot. A set that
+        opens a shared slot is also worth what the other uncovered deployments whose best
+        set uses that slot would gain by joining it for free."""
         value, extra, exact, _ = self.chosen[index]
         cost = self.plan.cost(extra)
+        deployment = self.found[index].deployment
+        joining = 0.0
         for key, (version, _) in extra.items():
-            if key[0] != "plain":
-                self.users.setdefault((*key, version), set()).add(index)
+            if key[0] == "plain":
+                continue
+            slot = (*key, version)
+            self.users.setdefault(slot, set()).add(index)
+            if slot in self.plan.shared:
+                continue
+            for other in self.users[slot]:
+                theirs = self.chosen.get(other)
+                if other != index and other in self.uncovered and theirs is not None \
+                        and theirs[0] > 0 and self.found[other].deployment is not deployment \
+                        and theirs[1].get(key, (None,))[0] == version:
+                    joining += theirs[0]
         if cost == 0 and value > 0:
             rank = (0, -value)
-        elif value > 0:
-            rank = (1, -value / cost)
+        elif value + joining > 0:
+            rank = (1, -(value + joining) / cost)
         else:
             rank = (2, -value / max(cost, 1))
         group = self.found[index]
@@ -281,7 +336,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         deployment's moves changed, is searched again and pushed back instead."""
         while self.heap:
             if time.monotonic() - self.started > self.policy.stop:
-                self.heap.clear()                     # answer in time with what is chosen
+                self.heap.clear()                     # leave the rest of the time to rule 4
                 return
             _, _, _, stamp, index, _ = heapq.heappop(self.heap)
             if stamp != self.stamps[index] or index not in self.uncovered:
@@ -293,11 +348,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
             if signature != self.signature(index) or not self.plan.fits(extra):
                 self.evaluate(index, exact=False)      # estimates offer only what fits
                 continue
-            group = self.found[index]
-            opened = self.plan.add(group.deployment, extra)
-            for other in self.of_deployment[group.deployment.deployment_id]:
-                if self.found[other].key in extra:
-                    self.uncovered.discard(other)
+            opened = self.take(index, extra)
             cheaper = set()
             for slot in opened:
                 cheaper |= self.users.get(slot, set())
@@ -363,21 +414,20 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         return None
 
     def complete(self, deployment: Deployment, fixed: Moves, key: tuple, move: tuple) -> Moves | None:
-        """`bundles.complete` for one seed within the plan's slots. While choosing by value a
-        search stops at `nodes` partial sets (a seed it gave up on counts as none), and an
-        earlier answer is reused: a set while it still fits, none while the plan has used
-        no fewer slots. The sweep that rule 4 needs searches to the end."""
-        memo = (deployment.deployment_id, key, move[0], frozenset((k, m[0]) for k, m in fixed.items()),
-                self.exact)
+        """`bundles.complete` for one seed within the plan's slots, for choosing by value: a
+        search stops at `nodes` partial sets (a seed it gave up on counts as none, the sweep
+        decides it exactly), and an earlier answer is reused: a set while it still fits,
+        none while the plan has used no fewer slots."""
+        memo = (deployment.deployment_id, key, move[0], frozenset((k, m[0]) for k, m in fixed.items()))
         if memo in self.sets:
             found, used = self.sets[memo]
             if found is not None and self.plan.fits(found):
                 return found
-            if found is None and used <= self.plan.used and not self.exact:
+            if found is None and used <= self.plan.used:
                 return None
         try:
             found = complete(self.state, deployment, fixed, {key: move}, self.plan.fits,
-                             nodes=None if self.exact else self.policy.nodes)
+                             nodes=self.policy.nodes)
         except GaveUp:
             found = None
         self.sets[memo] = (found, self.plan.used)
