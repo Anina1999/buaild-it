@@ -10,6 +10,7 @@ to the moment it was made is durable: an answer never rests on a change a kill c
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -28,6 +29,9 @@ from .validate import Invalid
 FORMAT = "exposure-state/3"
 FORMATS = ("exposure-state/1", "exposure-state/2", FORMAT)   # takeovers of earlier stages
 FLOOR = '{"floor":'                         # the log record of a takeover's first readable day
+# The state lives as long as the process; the collector is told so (`gc.freeze`) after a
+# rebuild and every SETTLED records, so a full collection never walks it mid-request.
+SETTLED = 2000
 ID = object()          # a path segment that is an id
 JSON, HTML = "application/json", "text/html; charset=utf-8"
 DASHBOARD = (pathlib.Path(__file__).parent / "dashboard.html").read_text(encoding="utf-8")
@@ -137,6 +141,7 @@ class App:
             self.floor = json.loads(records.pop(1))["floor"]
         self.records: list[str] = records[1:]
         self.state = self.replay(self.base, self.records, self.floor)
+        gc.freeze()
 
     # ---- the entry point -----------------------------------------------------------------
 
@@ -211,6 +216,8 @@ class App:
                 print(f"log write failed: {failure}", file=sys.stderr, flush=True)
                 os._exit(70)  # pylint: disable=protected-access
             self.records.append(record)
+            if len(self.records) % SETTLED == 0:
+                gc.freeze()
         return status, text
 
     def replay(self, base: str | None, records: list[str], floor: int | None,
@@ -244,6 +251,8 @@ class App:
             ([canon({"floor": state.floor})] if state.floor else []) + records
         self.log.replace([r.encode() for r in kept])
         self.state, self.base, self.records, self.floor = state, base, records, state.floor
+        gc.collect()          # the state replaced is garbage; the new one lives on
+        gc.freeze()
         return 204, ""
 
     def export(self) -> str:
