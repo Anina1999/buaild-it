@@ -1,12 +1,13 @@
-"""The lab: play seeded quarters of `world_1` against the service in process, once with
-spec §14's starting policy and once with a candidate, and compare the quarters' losses.
+"""The lab: play seeded quarters of `world_2` against the service in process, once with
+stage 2's starting policy and once with a candidate, and compare the quarters' losses.
 
     python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-108
     python lab/run_lab.py --test-dir ... --seeds 1-6 --grid          # tune Regret
+    python lab/run_lab.py --test-dir ... --seeds 1-6 --control       # what sharing buys
 
-Needs the kickoff's `world_1.py` and `held.py` (and httpx, which `world_1` imports). Every
-quarter ends with `world_1.audit`; a broken rule raises and the row says so. The lab skips
-fsync: it measures plans, not durability.
+Needs the kickoff's `world_2.py`, `world_1.py` and `held.py` (and httpx, which `world_1`
+imports). Every quarter ends with `audit`; a broken rule raises and the row says so. The lab
+skips fsync: it measures plans, not durability.
 """
 from __future__ import annotations
 
@@ -36,13 +37,28 @@ def seeds(text: str) -> list[int]:
     return found
 
 
+class Unshared(planner.Group):
+    """A group whose upgrades never share a slot: the control policy's view."""
+    shared = False
+
+
+def control(state, day: int, slots: int) -> list[dict]:
+    """The chosen policy blind to slot sharing: every upgrade is valued and counted alone."""
+    regret, tables = planner.POLICY, {}
+    found = planner.groups(state, day)
+    options = [regret.options(state, g, day, regret.cells, tables) for g in found]
+    found = [Unshared(g.deployment, g.package, g.start, g.held) for g in found]
+    return planner.ordered(planner.select(found, options, slots))
+
+
 def play(job: tuple) -> dict:
     """Play one quarter with one policy; the row of the table."""
     test_dir, seed, size, name, params = job
     sys.path.insert(0, test_dir)
-    import world_1 as sim  # pylint: disable=import-outside-toplevel
+    import world_2 as sim  # pylint: disable=import-outside-toplevel
     os.fsync = lambda fd: None
-    policy = planner.baseline if name == "baseline" else planner.Regret(**params)
+    policy = {"baseline": planner.baseline, "control": control}.get(name) \
+        or planner.Regret(**params)
     quarter = sim.make_quarter(seed, **(sim.largest() if size == "largest" else {}))
     service = InProcess(policy, error=sim.WorldError)
     started = time.monotonic()
@@ -66,6 +82,7 @@ def main() -> None:
     parser.add_argument("--seeds", default="101-108")
     parser.add_argument("--size", choices=SIZES, default="default")
     parser.add_argument("--grid", action="store_true", help="try every slack and lam")
+    parser.add_argument("--control", action="store_true", help="also play the control policy")
     parser.add_argument("--try", dest="tries", action="append", default=[],
                         help="a Regret setting to compare, e.g. slack=1,lam=0.5")
     parser.add_argument("--jobs", type=int, default=3)
