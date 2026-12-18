@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from .service import App, dumps
 
 BODY_LIMIT = 1 << 20              # an API request body (spec §2's data volume is far below)
-IMPORT_LIMIT = 512 << 20          # POST /_test/import
+TEST_LIMIT = 512 << 20            # POST /_test/reset and /_test/import
 REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request",
            401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
            405: "Method Not Allowed", 409: "Conflict", 422: "Unprocessable Content",
@@ -43,23 +43,24 @@ class Handler(BaseHTTPRequestHandler):
     def answer(self) -> None:
         """Read the body, ask the app, write the response."""
         try:
-            limit = IMPORT_LIMIT if self.path.startswith("/_test/import") else BODY_LIMIT
-            body = self.body(limit)
-            status, text = self.server.app.handle(
-                self.command, self.path, lambda name: self.headers.get_all(name) or [], body)
+            body = self.body(TEST_LIMIT if self.path.startswith("/_test/") else BODY_LIMIT)
         except TooLarge:
             self.close_connection = True
-            status, text = 422, dumps({"error": {"code": "validation_failed",
-                                                 "message": "request body too large"}})
-        except (ValueError, ConnectionError):
+            self.send(422, dumps({"error": {"code": "validation_failed",
+                                            "message": "request body too large"}}))
+            return
+        except (ValueError, OSError):
             self.close_connection = True
-            status, text = 400, dumps({"error": {"code": "bad_request",
-                                                 "message": "malformed request"}})
+            self.send(400, dumps({"error": {"code": "bad_request",
+                                            "message": "malformed request body"}}))
+            return
+        try:
+            status, text = self.server.app.handle(
+                self.command, self.path, lambda name: self.headers.get_all(name) or [], body)
         except Exception:  # pylint: disable=broad-exception-caught  # a bug answers 500, the worker lives
             traceback.print_exc(file=sys.stderr)
             self.close_connection = True
-            status, text = 500, dumps({"error": {"code": "internal",
-                                                 "message": "internal error"}})
+            status, text = 500, dumps({"error": {"code": "internal", "message": "internal error"}})
         self.send(status, text)
 
     def body(self, limit: int) -> bytes:
@@ -83,7 +84,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("negative Content-Length")
         if length > limit:
             raise TooLarge()
-        return self.rfile.read(length) if length else b""
+        data = self.rfile.read(length) if length else b""
+        if len(data) != length:
+            raise ConnectionError("the body ended early")
+        return data
 
     def send(self, status: int, text: str) -> None:
         """The whole response in one write."""
