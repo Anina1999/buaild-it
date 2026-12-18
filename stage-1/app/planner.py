@@ -11,7 +11,6 @@ lab. `Regret` ranks each group by what leaving it until its next window would co
 """
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 
@@ -89,14 +88,12 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     """Rank each group by the loss its best upgrade saves before the deployment's next
     window (plus `slack` days), net of the loss of exposures that upgrade would open.
 
-    An unflagged advisory counts as `1 + 9 * min(1, lam * p)` times its base weight, with
-    `p` its likelihood; when `delay` (days) is set, `p` is first lowered by the days the
-    advisory has gone unexploited since publication. Each group tries the newest `cells`
-    distinct closing versions; once `budget` seconds are spent the remaining groups try
-    only the newest one."""
-    slack: int = 0
-    lam: float = 1.0
-    delay: float = 0.0
+    An unflagged advisory counts as `1 + 9 * min(1, lam * likelihood / 1000)` times its
+    base weight. Each group tries the newest `cells` distinct closing versions; once
+    `budget` seconds are spent the remaining groups try only the newest one. The defaults
+    are the lab's choice (lab/RESULTS.md)."""
+    slack: int = 6
+    lam: float = 0.0
     cells: int = 32
     budget: float = 0.4
 
@@ -143,11 +140,7 @@ class Regret:  # pylint: disable=too-many-instance-attributes
         """The factor an advisory's exploitation is expected to put on its weight."""
         if advisory.exploited_day is not None and advisory.exploited_day <= day:
             return EXPLOITED
-        chance = advisory.likelihood / 1000
-        if self.delay and chance:
-            still = math.exp(-(day - advisory.published_day) / self.delay)
-            chance = chance * still / (1 - chance + chance * still)
-        return 1 + (EXPLOITED - 1) * min(1.0, self.lam * chance)
+        return 1 + (EXPLOITED - 1) * min(1.0, self.lam * advisory.likelihood / 1000)
 
 
 def gap(windows: list[int], day: int) -> int:

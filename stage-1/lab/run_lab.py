@@ -67,14 +67,13 @@ def main() -> None:
     parser.add_argument("--size", choices=SIZES, default="default")
     parser.add_argument("--grid", action="store_true", help="try every slack and lam")
     parser.add_argument("--try", dest="tries", action="append", default=[],
-                        help="a Regret setting to compare, e.g. slack=1,lam=0.5,delay=10")
+                        help="a Regret setting to compare, e.g. slack=1,lam=0.5")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     sys.path.insert(0, args.test_dir)
     import held  # pylint: disable=import-outside-toplevel
 
-    chosen = {"slack": planner.POLICY.slack, "lam": planner.POLICY.lam,
-              "delay": planner.POLICY.delay}
+    chosen = {"slack": planner.POLICY.slack, "lam": planner.POLICY.lam}
     grid = ([{"slack": s, "lam": l} for s, l in itertools.product((0, 1, 2, 4), (0, 0.5, 1, 2))]
             if args.grid else [chosen])
     grid += [{k: float(v) if "." in v else int(v) for k, v in (p.split("=") for p in t.split(","))}
