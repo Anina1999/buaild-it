@@ -1,0 +1,139 @@
+"""A package's releases and advisories, and which advisories each version is inside.
+
+A package is an ecosystem and a name. A release is identified by its version's key (two
+spellings of one version are one release) and keeps the text it was released as.
+
+The version line of a package is cut into cells at every `introduced` and `fixed` version
+of its advisories' ranges; inside a cell every version is inside the same advisories. A
+cell's advisories are a bitmask: bit i is the i-th advisory published for the package.
+
+The planner's views (`newer_index`, `suffix_and`, `distinct`) all index one list: the live
+releases, those not yanked, oldest first.
+"""
+from __future__ import annotations
+
+import bisect
+
+
+class Package:  # pylint: disable=too-many-instance-attributes
+    """One package: its releases, its yanks and its advisories."""
+
+    def __init__(self, ecosystem: str, name: str):
+        self.ecosystem, self.name = ecosystem, name
+        self.released: dict[tuple, str] = {}          # version key -> text as released
+        self.yanked: set[tuple] = set()               # keys of yanked releases
+        self.advisories: list[str] = []               # advisory ids; index = bit
+        self.ranges: list[list[tuple]] = []           # (introduced, fixed) keys per advisory
+        self._points: list[tuple] | None = None       # cell starts after the first cell
+        self._masks: list[int] = []
+        self._live: list[tuple] | None = None         # (key, text) of live releases, oldest first
+        self._live_keys: list[tuple] = []
+        self._suffix: list[int] | None = None         # AND of the masks of live[i:]
+        self._distinct: list[tuple] | None = None     # (index, mask, key, text), newest first
+
+    # ---- changes -------------------------------------------------------------------------
+
+    def add_release(self, key: tuple, text: str) -> None:
+        """Record a release."""
+        self.released[key] = text
+        self._live = self._suffix = self._distinct = None
+
+    def yank(self, key: tuple) -> None:
+        """Record a yank: the release stays released, but no plan moves to it."""
+        self.yanked.add(key)
+        self._live = self._suffix = self._distinct = None
+
+    def add_advisory(self, advisory_id: str, ranges: list[tuple]) -> int:
+        """Record an advisory; returns its bit."""
+        self.advisories.append(advisory_id)
+        self.ranges.append(ranges)
+        self._points = None
+        self._suffix = self._distinct = None
+        return 1 << (len(self.advisories) - 1)
+
+    # ---- cells ---------------------------------------------------------------------------
+
+    def _cells(self) -> None:
+        events: dict[tuple, list] = {}
+        count = [0] * len(self.advisories)
+        mask = 0
+        for index, ranges in enumerate(self.ranges):
+            for low, high in ranges:
+                if low is None:
+                    count[index] += 1
+                else:
+                    events.setdefault(low, []).append((index, 1))
+                if high is not None:
+                    events.setdefault(high, []).append((index, -1))
+        for index, held in enumerate(count):
+            if held:
+                mask |= 1 << index
+        points, masks = sorted(events), [mask]
+        for point in points:
+            for index, delta in events[point]:
+                before = count[index] > 0
+                count[index] += delta
+                if before != (count[index] > 0):
+                    mask ^= 1 << index
+            masks.append(mask)
+        self._points, self._masks = points, masks
+
+    def mask(self, key: tuple) -> int:
+        """The advisories the version `key` is inside, as a bitmask."""
+        if self._points is None:
+            self._cells()
+        return self._masks[bisect.bisect_right(self._points, key)]
+
+    def holding(self, key: tuple) -> list[str]:
+        """The ids of the advisories the version `key` is inside."""
+        return self.ids(self.mask(key))
+
+    def ids(self, mask: int) -> list[str]:
+        """The advisory ids of the bits of `mask`."""
+        found = []
+        while mask:
+            low = mask & -mask
+            found.append(self.advisories[low.bit_length() - 1])
+            mask ^= low
+        return found
+
+    # ---- live releases newer than a version ----------------------------------------------
+
+    def live(self) -> list[tuple]:
+        """(key, text as released) of every release not yanked, oldest first."""
+        if self._live is None:
+            self._live = sorted((k, t) for k, t in self.released.items() if k not in self.yanked)
+            self._live_keys = [k for k, _ in self._live]
+        return self._live
+
+    def newer_index(self, key: tuple) -> int:
+        """The index in `live()` of the oldest live release newer than `key`."""
+        self.live()
+        return bisect.bisect_right(self._live_keys, key)
+
+    def suffix_and(self, index: int) -> int:
+        """The AND of the masks of every live release from `live()[index]` on; all bits set
+        when there is none."""
+        if self._suffix is None:
+            live = self.live()
+            suffix, running = [0] * (len(live) + 1), -1
+            suffix[-1] = -1
+            for i in range(len(live) - 1, -1, -1):
+                running &= self.mask(live[i][0])
+                suffix[i] = running
+            self._suffix = suffix
+        return self._suffix[index]
+
+    def distinct(self) -> list[tuple]:
+        """(index in `live()`, mask, key, version text) of the newest live release of each
+        distinct mask, newest first. The masks of the live releases from `live()[i]` on are
+        exactly those whose entry has an index of at least i."""
+        if self._distinct is None:
+            live, seen, found = self.live(), set(), []
+            for index in range(len(live) - 1, -1, -1):
+                mask = self.mask(live[index][0])
+                if mask not in seen:
+                    seen.add(mask)
+                    found.append((index, mask, *live[index]))
+            self._distinct = found
+        return self._distinct
