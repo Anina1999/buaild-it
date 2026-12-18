@@ -99,40 +99,49 @@ class Regret:  # pylint: disable=too-many-instance-attributes
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         started = time.monotonic()
+        factors: dict[str, tuple[float, int]] = {}     # advisory -> (severity x exploit, band)
         scored = []
         for group in groups(state, day):
             tries = self.cells if time.monotonic() - started < self.budget else 1
-            value, text = self.best(state, group, day, tries)
+            value, text = self.best(state, group, day, tries, factors)
             scored.append((-value, group.deployment.deployment_id, group.package.name,
                            upgrade(group, text)))
         scored.sort(key=lambda row: row[:3])
         return ordered([row[3] for row in scored[:slots]])
 
-    def best(self, state: State, group: Group, day: int, tries: int) -> tuple[float, str]:
+    def best(self, state: State, group: Group, day: int, tries: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+             factors: dict) -> tuple[float, str]:
         """The best closing upgrade of `group` and what it is worth."""
         deployment, package = group.deployment, group.package
         horizon = gap(deployment.windows, day) + self.slack
         costs: dict[int, float] = {}
 
         def cost(index: int) -> float:
-            if index not in costs:
-                advisory = state.advisories[package.advisories[index]]
-                opened = deployment.exposures.get(advisory.advisory_id, day)
-                costs[index] = deployment.criticality * advisory.severity \
-                    * self.exploit(advisory, day) * days(horizon, fix_by(opened, advisory.severity) - day)
-            return costs[index]
+            found = costs.get(index)
+            if found is None:
+                advisory_id = package.advisories[index]
+                factor = factors.get(advisory_id)
+                if factor is None:
+                    advisory = state.advisories[advisory_id]
+                    factor = factors[advisory_id] = (
+                        advisory.severity * self.exploit(advisory, day),
+                        fix_by(0, advisory.severity))
+                opened = deployment.exposures.get(advisory_id, day)
+                found = costs[index] = deployment.criticality * factor[0]                     * days(horizon, opened + factor[1] - day)
+            return found
 
-        best, chosen, seen = None, None, set()
-        for numbers, text in reversed(package.order[group.start:]):
-            mask = package.mask(numbers)
+        best, chosen, tried = None, None, 0
+        for index, mask, text in package.distinct():
+            if index < group.start:
+                break
             closes = group.held & ~mask
-            if not closes or mask in seen:
+            if not closes:
                 continue
-            seen.add(mask)
-            value = sum(cost(i) for i in bits(closes)) - sum(cost(i) for i in bits(mask & ~group.held))
+            tried += 1
+            value = sum(map(cost, bits(closes))) - sum(map(cost, bits(mask & ~group.held)))
             if best is None or value > best:
                 best, chosen = value, text
-            if len(seen) >= tries:
+            if tried >= tries:
                 break
         return best, chosen
 

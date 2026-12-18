@@ -21,6 +21,7 @@ class Package:
         self._points: list[tuple] | None = None       # cell starts after the first cell
         self._masks: list[int] = []
         self._suffix: list[int] | None = None         # AND of the masks of order[i:]
+        self._distinct: list[tuple] | None = None     # (index, mask, text), newest first
 
     # ---- changes -------------------------------------------------------------------------
 
@@ -28,14 +29,14 @@ class Package:
         """Record a release."""
         self.released[text] = numbers
         bisect.insort(self.order, (numbers, text))
-        self._suffix = None
+        self._suffix = self._distinct = None
 
     def add_advisory(self, advisory_id: str, ranges: list[tuple]) -> int:
         """Record an advisory; returns its bit."""
         self.advisories.append(advisory_id)
         self.ranges.append(ranges)
         self._points = None
-        self._suffix = None
+        self._suffix = self._distinct = None
         return 1 << (len(self.advisories) - 1)
 
     # ---- cells ---------------------------------------------------------------------------
@@ -101,3 +102,18 @@ class Package:
                 suffix[i] = running
             self._suffix = suffix
         return self._suffix[index]
+
+    def distinct(self) -> list[tuple]:
+        """(index in `order`, mask, version text) of the newest release of each distinct
+        mask, newest first. The masks of the releases from `order[i]` on are exactly those
+        whose entry has an index of at least i."""
+        if self._distinct is None:
+            seen, found = set(), []
+            for index in range(len(self.order) - 1, -1, -1):
+                numbers, text = self.order[index]
+                mask = self.mask(numbers)
+                if mask not in seen:
+                    seen.add(mask)
+                    found.append((index, mask, text))
+            self._distinct = found
+        return self._distinct
