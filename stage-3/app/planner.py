@@ -239,43 +239,57 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         return self.plan.upgrades()
 
     def sweep(self) -> None:
-        """Rule 4: while the plan has slots left, add, for each uncovered group in order, a
-        set that closes it, whatever its value: a single move when one is allowed, else the
-        first set the exact search finds over every closing release, oldest first."""
+        """Rule 4: while the plan has slots left, close every uncovered group that still
+        can be, whatever the value. First every single move that is allowed and fits (cheap,
+        so never cut short); then, while time is left, the exact search over every closing
+        release, oldest first, going back to single moves after each set it adds."""
         until = self.started + self.policy.limit
         while self.plan.used < self.plan.slots:
-            added = False
-            for index in sorted(self.uncovered):
-                if index not in self.uncovered:
-                    continue
-                if time.monotonic() > until:
-                    return
-                found = self.closing(index, until)
-                if found is not None:
-                    self.take(index, found)
-                    added = True
-                    if self.plan.used >= self.plan.slots:
-                        return
-            if not added:
+            if self.singles():
+                continue
+            if not self.sets_until(until):
                 return
 
-    def closing(self, index: int, until: float) -> Moves | None:
-        """A set that closes the group and fits, or None (exact unless `until` passes)."""
+    def singles(self) -> bool:
+        """Add a single closing move for each uncovered group that has one allowed and
+        fitting; whether any was added."""
+        added = False
+        for index in sorted(self.uncovered):
+            if index not in self.uncovered or self.plan.used >= self.plan.slots:
+                continue
+            group = self.found[index]
+            fixed = self.plan.fixed(group.deployment)
+            for move in self.closing_moves(index):
+                if broken(self.state, group.deployment, {**fixed, **move}) is None:
+                    self.take(index, move)
+                    added = True
+                    break
+        return added
+
+    def sets_until(self, until: float) -> bool:
+        """Add the first set the exact search finds for an uncovered group, unless `until`
+        passes first; whether one was added."""
+        for index in sorted(self.uncovered):
+            group = self.found[index]
+            fixed = self.plan.fixed(group.deployment)
+            for move in self.closing_moves(index):
+                if time.monotonic() > until:
+                    return False
+                try:
+                    found = complete(self.state, group.deployment, fixed, move, self.plan.fits,
+                                     until=until)
+                except GaveUp:
+                    return False
+                if found is not None:
+                    self.take(index, found)
+                    return True
+        return False
+
+    def closing_moves(self, index: int) -> list[Moves]:
+        """The group's single moves that close one of its exposures and fit, oldest first."""
         group = self.found[index]
-        deployment, fixed = group.deployment, self.plan.fixed(group.deployment)
-        moves = [{group.key: move} for move in group.package.live()[group.start:]
-                 if group.held & ~group.package.mask(move[0]) and self.plan.fits({group.key: move})]
-        for move in moves:
-            if broken(self.state, deployment, {**fixed, **move}) is None:
-                return move
-        for move in moves:
-            try:
-                found = complete(self.state, deployment, fixed, move, self.plan.fits, until=until)
-            except GaveUp:
-                return None
-            if found is not None:
-                return found
-        return None
+        return [{group.key: move} for move in group.package.live()[group.start:]
+                if group.held & ~group.package.mask(move[0]) and self.plan.fits({group.key: move})]
 
     def take(self, index: int, extra: Moves) -> set[tuple]:
         """Add the group's set to the plan; the shared slots it opened."""
