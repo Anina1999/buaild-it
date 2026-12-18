@@ -98,6 +98,8 @@ def main() -> None:
     jobs = [(args.test_dir, seed, args.size, "baseline", {}) for seed in seeds(args.seeds)]
     jobs += [(args.test_dir, seed, args.size, "regret", params)
              for params in grid for seed in seeds(args.seeds)]
+    if args.control:
+        jobs += [(args.test_dir, seed, args.size, "control", {}) for seed in seeds(args.seeds)]
     with multiprocessing.Pool(args.jobs) as pool:
         rows = pool.map(play, jobs, chunksize=1)
     start = {r["seed"]: r["loss"] for r in rows if r["policy"] == "baseline"}
@@ -108,8 +110,8 @@ def main() -> None:
         score = None
         if row["loss"] is not None and start.get(row["seed"]):
             score = held.quarter_score(row["loss"], start[row["seed"]])
-        label = "" if row["policy"] == "baseline" else \
-            ", ".join(f"{k}={v}" for k, v in row["params"].items())
+        label = {"baseline": "", "control": "control (no sharing)"}.get(row["policy"]) \
+            or ", ".join(f"{k}={v}" for k, v in row["params"].items())
         if row["policy"] != "baseline":
             means.setdefault(label, []).append(score or 0.0)
         print(f"| {row['seed']} | {row['size']} | {row['policy']} | {label} | "

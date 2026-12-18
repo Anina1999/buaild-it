@@ -1,75 +1,74 @@
-# Lab results — the planner against spec §14's starting policy
+# Lab results, stage 2 — the planner against stage 2's starting policy
 
-Plan unit U7. Each row plays one seeded quarter of the kickoff's `world_1.make_quarter` against
-the service in process (`lab/inprocess.py`, no sockets, fsync skipped), ends with
-`world_1.audit`, and scores with the judges' own `held.quarter_score(loss, start_loss)`.
-`start_loss` is the same quarter played with `planner.baseline`, spec §14 read literally.
-The held quarters' key is not in the stage material, so these seeds stand in for it.
+Plan unit U6. Each row plays one seeded quarter of the kickoff's `world_2.make_quarter` (four
+ecosystems, versions written several ways, yanks, freezes, halved slots) against the service
+in process (`lab/inprocess.py`, no sockets, fsync skipped), ends with `world_2.audit`, and
+scores with the judges' own `held.quarter_score(loss, start_loss)`. `start_loss` is the same
+quarter played with `planner.baseline`, stage 2's starting policy read literally (plan D10):
+the whole list walked, the oldest live closing version that keeps the plan within `slots`
+slots. The held quarters' key is not in the stage material, so these seeds stand in for it.
 
 ## How to run
 
-From `stage-1/`, with the kickoff's virtualenv (it has `httpx`, which `world_1` imports):
+From `stage-2/`, with the kickoff's virtualenv (`world_1`, which `world_2` imports, needs httpx):
 
 ```sh
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-108
+python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-108 --control
 python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 201-202 --size largest
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-6 --grid
+python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-6 --try slack=4,lam=0
 ```
 
 ## Chosen policy
 
-`planner.Regret(slack=6, lam=0.0)` (the defaults in `app/planner.py`, `POLICY`), with
-`cells=32` and `budget=0.05` s. The plan started the budget at 0.4 s; the full-size load
-check (U8) and review finding R1 lowered it, and the per-plan cost tables were added: a
-skewed full-size state took 0.67 s per plan at 0.4 and about 0.1–0.15 s now (in process).
-Plans of the generator's quarters take under 0.05 s, and the losses below were re-checked
-unchanged after each of these changes (seeds 101, 104, 108, 201).
-Each candidate (deployment, package) gets the version whose upgrade saves the most
-weighted loss over the days until the deployment's next window plus 6, net of any
-exposure the new version would open; groups are taken best first.
-`lam=0` means an unflagged advisory's `likelihood` is not used.
+`planner.Regret(slack=6, lam=0.0)`, `cells=32`, `budget=0.05` s (the defaults in
+`app/planner.py`, `POLICY`). Each candidate (deployment, package) values its newest distinct
+live closing versions by the weighted loss the upgrade saves before the deployment's next
+unfrozen window plus 6 days, net of exposures the version would open. Slots then go best
+first: a `plain` group alone, or a version of another ecosystem's package together with every
+uncovered deployment it helps, in one slot (plan D9). The loop stops only when every group is
+upgraded or the slots are spent (rule 4).
 
 ## Held-out quarters (not used for tuning)
 
-| seed | size | start_loss (§14) | loss (chosen) | score | broke |
+| seed | size | start_loss (baseline) | loss (chosen) | score | broke |
 |---|---|---|---|---|---|
-| 101 | default | 60511049 | 33045213 | 45.4 | |
-| 102 | default | 78840320 | 39164991 | 50.3 | |
-| 103 | default | 66558863 | 32204825 | 51.6 | |
-| 104 | default | 58242202 | 32345481 | 44.5 | |
-| 105 | default | 50777632 | 24691585 | 51.4 | |
-| 106 | default | 64641994 | 34371527 | 46.8 | |
-| 107 | default | 62466235 | 29444390 | 52.9 | |
-| 108 | default | 89762033 | 35579964 | 60.4 | |
-| 201 | largest | 238200784 | 93790203 | 60.6 | |
-| 202 | largest | 276280059 | 100916929 | 63.5 | |
+| 101 | default | 53325461 | 22479141 | 57.8 | |
+| 102 | default | 53676761 | 20277075 | 62.2 | |
+| 103 | default | 53979363 | 18975301 | 64.8 | |
+| 104 | default | 50462466 | 18969880 | 62.4 | |
+| 105 | default | 50533298 | 22737867 | 55.0 | |
+| 106 | default | 47415174 | 17977512 | 62.1 | |
+| 107 | default | 61849799 | 21611402 | 65.1 | |
+| 108 | default | 48025805 | 21775139 | 54.7 | |
+| 201 | largest | 261110927 | 78412250 | 70.0 | |
+| 202 | largest | 218162986 | 66704622 | 69.4 | |
 
-Mean score 50.4 over the 8 default quarters, 62.0 over the 2 largest; every quarter passed
-`audit` for both policies; on no quarter is the chosen policy's loss above the baseline's.
-Acceptance of plan U7 (mean > 0, no losing seed) holds.
+Mean score 60.5 over the 8 default quarters (worst 54.7), 69.7 over the 2 largest; every
+quarter passed `audit` for both policies; on no quarter is the chosen policy's loss above the
+baseline's. Acceptance of plan D14/U6 holds.
+
+## What slot sharing buys (control)
+
+The control plays the chosen valuation but counts every upgrade as a slot of its own (the
+stage-1 way, `lab/run_lab.py --control`). On all 8 default held-out quarters it **breaks rule
+4** within the first three days (`WorldError: … 17 of 18 slots used while … would close …`):
+when two of its upgrades share a slot the plan uses fewer slots than it believes, and a
+closable group is left out. So counting slots as stage 2 does is a correctness requirement
+here, not only a gain: the control scores 0 on every one of these quarters.
 
 ## Tuning (seeds 1–6, default size)
 
 Mean score over the six quarters, every quarter audited:
 
-| slack | lam=0 | lam=0.25 | lam=0.5 | lam=1 | lam=2 |
-|---|---|---|---|---|---|
-| 0 | 46.2 | | 45.5 | 44.7 | 43.3 |
-| 1 | 51.5 | | 50.8 | 50.2 | 49.2 |
-| 2 | 53.3 | | 53.0 | 52.2 | 51.1 |
-| 4 | 54.6 | | 54.4 | 53.7 | 52.4 |
-| 6 | **54.8** | | | | |
-| 8 | 54.5 | 54.8 | | | |
-| 12 | 54.1 | | | | |
-| 20 | 53.4 | | | | |
-| 30 | 52.2 | | | | |
+| setting | mean score |
+|---|---|
+| slack=0, lam=0 | 57.4 |
+| slack=2, lam=0 | 60.8 |
+| slack=4, lam=0 | 61.3 |
+| **slack=6, lam=0** | **61.5** |
+| slack=6, lam=0.5 | 61.4 |
+| slack=8, lam=0 | 61.3 |
+| slack=12, lam=0 | 60.9 |
 
-slack 4–8 is a plateau; 6 was taken from its middle. A larger `lam` lowered the score at
-every slack, so the exploit likelihood is left out (`lam=0`).
-
-## Tried and dropped
-
-- Lowering an unflagged advisory's likelihood by the days it has gone unexploited
-  (`p·s/(1−p+p·s)`, `s = exp(−age/delay)`): 54.0 (`slack=8, lam=1, delay=10`) and 53.2
-  (`slack=8, lam=2, delay=5`), both below `lam=0`. Removed from the code.
-- Leftover slots on non-closing upgrades (plan D14, optional, default off): not tried.
+As in stage 1, slack 4–8 is a plateau and the exploit likelihood adds nothing; the stage-1
+defaults were kept.
