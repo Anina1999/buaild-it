@@ -75,7 +75,7 @@ class Advisory:  # pylint: disable=too-few-public-methods,too-many-instance-attr
     def __init__(self, body: dict, bit: int):
         self.advisory_id = body["advisory_id"]
         self.package = body["package"]
-        self.ranges = body["ranges"]
+        self.ranges = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in body["ranges"]]
         self.severity = body["severity"]
         self.likelihood = body["likelihood"]
         self.published_day = body["day"]

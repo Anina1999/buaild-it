@@ -1,0 +1,182 @@
+"""The log, recovery, and state transfer (spec §2 restart, §12 retries, §13)."""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+from app.service import App, canon, digest
+from app.store import NAME
+from tests.helpers import FEED, OPS, SCANNER, Client, ServiceCase, advisory, fleet, scan
+
+
+def busy(case: ServiceCase) -> list:
+    """A short history touching every keyed endpoint; the keyed requests sent, with their
+    responses, refusals included."""
+    c, sent = case.client, []
+
+    def post(path, token, body):
+        key = f"busy-{len(sent)}"
+        response = c.post(path, token, body, key=key)
+        sent.append((path, token, body, key, response.status, response.text))
+
+    case.libz()
+    post("/releases", FEED, {"package": "libq", "version": "2.0.0", "day": 1})
+    post("/releases", FEED, {"package": "libq", "version": "2.0.0", "day": 1})        # refused
+    # fields in another order than the log keeps them: the answer must not depend on it
+    post("/advisories", FEED, advisory("A2", "libq", 1, ranges=[{"fixed": None, "introduced": None}]))
+    post("/deployments/d2/scans", SCANNER, scan(1, libz="1.1.0", libq="2.0.0"))
+    post("/advisories/A1/exploited", FEED, {"day": 2})
+    post("/deployments/d3/changes", OPS, {"day": 2, "windows": [2, 5]})
+    post("/tokens", OPS, {"role": "scanner", "token": "scanner-2", "day": 2})
+    post("/tokens", OPS, {"team_id": "t2", "token": "t2-2", "day": 2})
+    post("/plans", OPS, {"day": 2, "slots": 3})
+    post("/plans", OPS, {"day": 1, "slots": 3})                                       # stale
+    post("/plans", OPS, {"day": 2, "slots": 3})                                       # planned
+    return sent
+
+
+def reads(case: ServiceCase) -> dict:
+    """Everything a caller can read."""
+    c = case.client
+    found = {"summary": c.get("/summary", OPS).text, "exposures": c.get("/exposures", OPS, limit=500).text}
+    for d in ("d1", "d2", "d3"):
+        found[d] = c.get(f"/deployments/{d}", OPS).text
+    for a in ("A1", "A2"):
+        found[a] = c.get(f"/advisories/{a}", OPS).text
+    return found
+
+
+class Restart(ServiceCase):
+    def test_everything_sent_stays_true(self):
+        sent = busy(self)
+        before, exported = reads(self), self.client.send("GET", "/_test/export").text
+        self.restart()
+        self.assertEqual(reads(self), before)
+        self.assertEqual(self.client.send("GET", "/_test/export").text, exported)
+        tokens = {FEED: FEED, SCANNER: "scanner-2", OPS: OPS}
+        for path, token, body, key, status, text in sent:
+            again = self.client.post(path, tokens[token], body, key=key)
+            self.assertEqual((again.status, again.text), (status, text), path)
+        self.refused(self.client.post("/plans", OPS, {"day": 2, "slots": 3}), 409, "already_planned")
+        self.refused(self.client.post("/tokens", OPS, {"role": "feed", "token": SCANNER, "day": 2}),
+                     409, "token_taken")
+        self.refused(self.client.get("/summary", "nobody-else"), 401, "unauthenticated")
+        self.refused(self.client.get("/deployments/d2", "team-t2"), 401, "unauthenticated")
+
+    def test_a_reset_survives(self):
+        busy(self)
+        self.assertEqual(self.client.send("POST", "/_test/reset", body=fleet(2)).status, 204)
+        self.restart()
+        self.refused(self.client.get("/deployments/d3", OPS), 404, "not_found")
+        self.assertEqual(self.ok(self.client.get("/summary", OPS))["day"], 0)
+
+    def test_a_torn_last_record_is_cut_at_every_byte(self):
+        busy(self)
+        self.app.log.close()
+        path = os.path.join(self.folder.name, NAME)
+        with open(path, "rb") as file:
+            data = file.read()
+        before_last = App(self.folder.name)
+        records = before_last.records
+        before_last.log.close()
+        whole = len(data)
+        last = len(records[-1].encode()) + 8
+        expected = None
+        for cut in range(whole - last, whole):
+            with tempfile.TemporaryDirectory() as other:
+                with open(os.path.join(other, NAME), "wb") as file:
+                    file.write(data[:cut])
+                app = App(other)
+                try:
+                    self.assertEqual(app.records, records[:-1], cut)
+                    got = app.export()
+                    expected = expected or got
+                    self.assertEqual(got, expected)
+                    self.assertEqual(os.path.getsize(os.path.join(other, NAME)), whole - last)
+                finally:
+                    app.log.close()
+        self.app = App(self.folder.name)
+
+
+class Transfer(ServiceCase):
+    def test_export_import_behaves_as_the_exporter(self):
+        sent = busy(self)
+        before, document = reads(self), self.client.send("GET", "/_test/export").text
+        with tempfile.TemporaryDirectory() as other:
+            target = App(other)
+            try:
+                client = Client(target)
+                self.assertEqual(client.send("POST", "/_test/import", raw=document.encode()).status, 204)
+                self.assertEqual(client.send("GET", "/_test/export").text, document)
+                self.client, mine = client, self.client
+                self.assertEqual(reads(self), before)
+                tokens = {FEED: FEED, SCANNER: "scanner-2", OPS: OPS}
+                for path, token, body, key, status, text in sent:
+                    again = client.post(path, tokens[token], body, key=key)
+                    self.assertEqual((again.status, again.text), (status, text), path)
+                for c in (client, mine):
+                    self.refused(c.post("/releases", FEED, {"package": "x", "version": "1.0.0", "day": 1}),
+                                 409, "stale_time")
+                    self.refused(c.post("/plans", OPS, {"day": 2, "slots": 0}), 409, "already_planned")
+                self.assertEqual(client.post("/plans", OPS, {"day": 3, "slots": 2}, key="next").text,
+                                 mine.post("/plans", OPS, {"day": 3, "slots": 2}, key="next").text)
+            finally:
+                target.log.close()
+
+    def test_documents_it_did_not_produce(self):
+        busy(self)
+        c = self.client
+        document = json.loads(c.send("GET", "/_test/export").text)
+        before = c.send("GET", "/_test/export").text
+        changed = json.loads(json.dumps(document))
+        changed["records"][0]["body"]["version"] = "1.9.9"
+        flipped = dict(document, digest="0" * 64)
+        unknown = json.loads(json.dumps(document))
+        unknown["records"].append({**unknown["records"][-1], "path": "/nothing", "key": "zz"})
+        for raw in (b"{}", b"[]", b"null", json.dumps(flipped).encode(), json.dumps(changed).encode(),
+                    json.dumps(unknown).encode(), before.encode()[:-5], b"[" * 100000,
+                    json.dumps({**document, "extra": 1}).encode(),
+                    json.dumps({**document, "format": "x"}).encode()):
+            self.refused(c.send("POST", "/_test/import", raw=raw), 422, "validation_failed")
+            self.assertEqual(c.send("GET", "/_test/export").text, before)
+        self.restart()
+        self.assertEqual(self.client.send("GET", "/_test/export").text, before)
+
+    def test_a_recomputed_digest_does_not_pass_a_changed_record(self):
+        busy(self)
+        c = self.client
+        document = json.loads(c.send("GET", "/_test/export").text)
+        before = c.send("GET", "/_test/export").text
+        document["records"][2]["response"] = document["records"][2]["response"].replace("201", "202")
+        document["records"][3]["status"] = 200
+        document["digest"] = digest(canon(document["base"]), [canon(r) for r in document["records"]])
+        self.refused(c.send("POST", "/_test/import", raw=json.dumps(document).encode()), 422,
+                     "validation_failed")
+        self.assertEqual(c.send("GET", "/_test/export").text, before)
+
+    def test_empty_import_and_before_any_reset(self):
+        with tempfile.TemporaryDirectory() as other:
+            fresh = App(other)
+            try:
+                document = Client(fresh).send("GET", "/_test/export").text
+                self.assertEqual(json.loads(document)["base"], None)
+                self.assertEqual(self.client.send("POST", "/_test/import", raw=document.encode()).status, 204)
+                self.refused(self.client.get("/summary", OPS), 401, "unauthenticated")
+            finally:
+                fresh.log.close()
+
+
+class Directory(unittest.TestCase):
+    def test_the_data_directory_is_made(self):
+        root = tempfile.mkdtemp()
+        try:
+            app = App(os.path.join(root, "a", "b"))
+            app.log.close()
+            self.assertTrue(os.path.isfile(os.path.join(root, "a", "b", NAME)))
+        finally:
+            shutil.rmtree(root)
+
+
+if __name__ == "__main__":
+    unittest.main()
