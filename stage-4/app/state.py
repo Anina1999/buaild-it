@@ -26,6 +26,7 @@ A, and cannot reach day A.
 from __future__ import annotations
 
 import bisect
+import json
 from collections import Counter, OrderedDict
 
 from . import versions
@@ -255,8 +256,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         # amendments and withdrawals, in moment order (stage 4)
         self.events: dict[tuple[str, str], tuple[list, list]] = {}
         self.plans: dict[int, dict] = {}
-        # (caller kind, key) -> (path, canonical body, status, response): spec §12
-        self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
+        # (caller kind, key) -> (path, canonical body, status, response): spec §12; or,
+        # restored from a document and not read yet, the index of its record in `texts`
+        self.keys: dict[tuple[str, str], tuple | int] = {}
+        self.texts: list[str] = []
         # (deployment, advisory) -> [(from, until)] (stage 4)
         self.acceptances: dict[tuple[str, str], list[tuple[int, int]]] = {}
         self.accepting: set[str] = set()                # deployments with an acceptance
@@ -285,6 +288,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             return LATER
         index = bisect.bisect_right(self.marks_days, known)
         return self.marks_n[index] if index < len(self.marks_n) else LATER
+
+    def unpack(self, who: str, key: str, index: int) -> tuple:
+        """A restored key's (path, body, status, response), read from its record."""
+        record = json.loads(self.texts[index])
+        found = self.keys[who, key] = (record["path"], record["body"], record["status"],
+                                       record["response"])
+        return found
 
     def forget(self) -> None:
         """Drop the kept past days as known now: a late scan or flag can change them."""

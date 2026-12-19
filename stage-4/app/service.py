@@ -266,10 +266,10 @@ class App:
                 base = canon(validate.reset_body(validate.parse_json(body)))
                 state, records = self.replay(base, [], 0), []
             else:
-                document, texts, written = read_document(body)
-                base, records, floor, parsed, data = self.imported(document, texts, written)
+                text = body.decode("utf-8")
+                base, records, floor, parsed, data = self.imported(json.loads(text), text)
                 if data is not None:          # its own format with the state the records made
-                    state = restored(base, records, floor, parsed, data)
+                    state = restored(base, records, floor, data)
                 else:
                     # its own format is trusted on its digest; an earlier stage's is
                     # replayed and every answer compared
@@ -285,21 +285,22 @@ class App:
 
     def export(self) -> str:
         """The state as a document `POST /_test/import` takes. Each record is the text of
-        the log's record, written as the JSON object it is (stage 3 wrote it as a JSON
-        string), so an import reads it once and can check the digest and write the log
-        without spelling it again."""
+        the log's record (a JSON string), so an import can check the digest and write the
+        log without spelling it again; from stage 4 on the document also carries the state
+        its records made (`snapshot`), so an import need not replay them."""
         made = canon(snapshot.dump(self.state))
         return (f'{{"format":"{FORMAT}","base":{self.base or "null"},"floor":{self.floor},'
-                f'"records":[{",".join(self.records)}],"state":{made},'
+                f'"records":[{",".join(map(json.dumps, self.records))}],"state":{made},'
                 f'"digest":"{digest(self.base, self.records, self.floor, made)}"}}')
 
     @staticmethod
-    def imported(document, texts: list[str] | None = None, written: str | None = None
-                 ) -> tuple[str | None, list[str], int | None, list | None, dict | None]:
-        """The base, records, floor and parsed records of an exported document: for this
-        service's format its floor and no parsed records (it replays on trust); for an
-        earlier stage's no floor (it takes the highest day it accepted) and the records to
-        replay and compare. `Invalid` for anything else."""
+    def imported(document, text: str = "") -> tuple[str | None, list[str], int | None,
+                                                     list | None, dict | None]:
+        """The base, records, floor, parsed records and state of an exported document: for
+        this service's format its floor, no parsed records (it is restored from its state,
+        or replayed on trust) and its state, if it carries one; for an earlier stage's no
+        floor (it takes the highest day it accepted) and the records to replay and compare.
+        `Invalid` for anything else. `text`: the document as written."""
         validate.obj(document, ("format", "base", "records", "digest"), ("floor", "state"),
                      what="document")
         given = document["format"]
@@ -313,18 +314,7 @@ class App:
         elif "floor" in document:
             raise Invalid("a stage-1 or stage-2 document has no floor")
         base = None if document["base"] is None else canon(document["base"])
-        made, checked = None, False
-        if given == FORMAT:
-            if not all(isinstance(r, dict) for r in document["records"]):
-                raise Invalid("a record is not a record")
-            made = None if "state" not in document else written
-            records = texts
-            checked = texts is not None and len(texts) == len(document["records"]) and \
-                document["digest"] == digest(base, texts, floor, made)
-            if not checked:
-                records = [canon(r) for r in document["records"]]          # written another way
-                made = None if "state" not in document else canon(document["state"])
-        elif floor is None:
+        if floor is None:
             records = [canon(r) for r in document["records"]]
         elif all(isinstance(r, str) for r in document["records"]):
             records = document["records"]
@@ -332,90 +322,36 @@ class App:
             raise Invalid("a record is not a record's text")
         if base is None and records:
             raise Invalid("records without a reset")
-        if not checked and document["digest"] != digest(base, records, floor, made):
+        made = None
+        if "state" in document:
+            made = written_state(text)
+            if made is None or document["digest"] != digest(base, records, floor, made):
+                made = canon(document["state"])                 # written another way
+        if document["digest"] != digest(base, records, floor, made):
             raise Invalid("the document's digest does not match")
         if given == FORMAT:
-            return base, records, floor, document["records"], document.get("state")
+            return base, records, floor, None, document.get("state")
         parsed = document["records"] if given != OWN_TEXT else \
             [validate.parse_json(r.encode()) for r in records]
         return base, records, None, parsed, None
 
 
-def read_document(body: bytes) -> tuple[object, list[str] | None, str | None]:
-    """A document's JSON value; when it is an object holding a list `records` at its top
-    level, the text of each of those records as written (else None); and the text of its
-    `state` as written (else None)."""
-    text = body.decode("utf-8")
-    decoder = json.JSONDecoder()
-    found: dict = {}
-    texts: list[str] | None = None
-    written: str | None = None
-    end, at = len(text), skip(text, 0)
-    if at >= end or text[at] != "{":
-        return json.loads(text), None, None
-    at = skip(text, at + 1)
-    while at < end and text[at] != "}":
-        name, at = decoder.raw_decode(text, at)
-        at = skip(text, at)
-        if not isinstance(name, str) or name in found or text[at] != ":":
-            raise Invalid("not a document this service exported")
-        at = skip(text, at + 1)
-        if name == "records" and text[at] == "[":
-            values, texts, at = [], [], skip(text, at + 1)
-            while text[at] != "]":
-                value, after = decoder.raw_decode(text, at)
-                values.append(value)
-                texts.append(text[at:after])
-                at = skip(text, after)
-                if text[at] == ",":
-                    at = skip(text, at + 1)
-                elif text[at] != "]":
-                    raise Invalid("not a document this service exported")
-            found[name], at = values, at + 1
-        else:
-            found[name], after = decoder.raw_decode(text, at)
-            if name == "state":
-                written = text[at:after]
-            at = after
-        at = skip(text, at)
-        if text[at] == ",":
-            at = skip(text, at + 1)
-        elif text[at] != "}":
-            raise Invalid("not a document this service exported")
-    if skip(text, at + 1) != end:
-        raise Invalid("not a document this service exported")
-    return found, texts, written
+def written_state(text: str) -> str | None:
+    """The text of a document's `state` as this service writes it (just before its
+    `digest`, the last member), or None; the digest says whether it is."""
+    start, end = text.rfind(',"state":'), text.rfind(',"digest":"')
+    return text[start + len(',"state":'):end] if 0 <= start < end else None
 
 
-RECORD = {"caller", "key", "path", "body", "status", "response"}
-
-
-def restored(base: str | None, records: list[str], floor: int, parsed: list, data: dict) -> State:
-    """The state a document of this service's own format carries, its keys table taken
-    from its records; `Invalid` when it is not the state those records made: as many
-    requests, the same highest accepted day and floor."""
-    state = snapshot.restore(validate.reset_body(json.loads(base)) if base is not None else None, data)
-    top = 0
-    for record in parsed:
-        if type(record) is not dict or record.keys() != RECORD:  # pylint: disable=unidiomatic-typecheck
-            raise Invalid("a record is malformed")
-        who, key, path = record["caller"], record["key"], record["path"]
-        if not all(isinstance(v, str) for v in (who, key, path, record["response"])) \
-                or not isinstance(record["body"], dict) or (who, key) in state.keys:
-            raise Invalid("a record is malformed")
-        state.keys[(who, key)] = (path, record["body"], record["status"], record["response"])
-        if record["status"] < 300:
-            top = max(top, record["body"]["day"])
-    if state.n != len(records) or state.day != top or state.floor != floor:
+def restored(base: str | None, records: list[str], floor: int, data: dict) -> State:
+    """The state a document of this service's own format carries; `Invalid` when it is
+    not the state those records made: one request, one key and one ordinal per record,
+    the same floor."""
+    state = snapshot.restore(validate.reset_body(json.loads(base)) if base is not None else None,
+                             data, records)
+    if state.n != len(records) or len(state.keys) != len(records) or state.floor != floor:
         raise Invalid("the state is not the one the records made")
     return state
-
-
-def skip(text: str, at: int) -> int:
-    """The first position from `at` that is not JSON whitespace."""
-    while at < len(text) and text[at] in " \t\n\r":
-        at += 1
-    return at
 
 
 def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: dict) -> str:
@@ -492,6 +428,8 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
     when the log is being replayed)."""
     spelled = canon(body)
     stored = state.keys.get((who, key))
+    if type(stored) is int:  # pylint: disable=unidiomatic-typecheck  # restored, not read yet
+        stored = state.unpack(who, key, stored)
     if stored is not None:
         if stored[0] == path and spelled_as(stored[1]) == spelled:
             return stored[2], stored[3], None

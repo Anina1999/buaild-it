@@ -3,9 +3,10 @@
 A document of this service's own format carries, beside its records, the state they made
 (`dump`); an import restores it (`restore`) instead of replaying every record. The records
 stay the source of truth: they are digest-checked with the state, written to the log, and
-a restart replays the log. What a state holds that the records alone say (the idempotency
-keys and their answers) is taken from the records; what can be worked out from the rest
-(callers, who runs what, open exposures, the advisories' events by package) is worked out.
+a restart replays the log. The idempotency keys are restored in the order of the records
+that made them, each answered from its record when it is repeated; what can be worked out
+from the rest (callers, who runs what, open exposures, the advisories' events by package)
+is worked out.
 
 Version keys are written as JSON lists and read back as the tuples they were; what a
 deployment runs is written as the text the scan used, and its key worked out again.
@@ -44,9 +45,9 @@ def dump(state: State) -> dict:
                         [[day, n, texts, severity] for day, n, _, severity, texts in a.revisions]]
                        for a in state.advisories.values()],
         "deployments": [[d.deployment_id, d.criticality, d.windows, d.freezes, d.setting_days,
-                         d.settings, [[day, n, [[e, p, text] for (e, p), (text, _) in s.running.items()]]
-                                      for day, n, s in d.scans]]
+                         d.settings, changes(d)]
                         for d in state.deployments.values()],
+        "keys": [list(k) for k in state.keys],
         "spans": [[opened, finite(closed), d, a, born, finite(dead)]
                   for opened, closed, d, a, born, dead in state.spans],
         "plans": sorted(state.plans.items()),
@@ -54,8 +55,23 @@ def dump(state: State) -> dict:
     }
 
 
-def restore(base: dict | None, data: dict) -> State:  # pylint: disable=too-many-locals
-    """The state `dump` wrote, over the reset body `base` (its keys table empty)."""
+def changes(deployment: Deployment) -> list:
+    """The deployment's scans in moment order, each as what changed from the one before:
+    (day, n, [ecosystem, package, text] of what it runs anew, [ecosystem, package] of what
+    it no longer runs), each sorted."""
+    found, before = [], {}
+    for day, n, snapshot in deployment.scans:
+        running = snapshot.running
+        found.append([day, n, sorted([e, p, text] for (e, p), (text, _) in running.items()
+                                     if before.get((e, p), (None,))[0] != text),
+                      sorted([e, p] for e, p in before if (e, p) not in running)])
+        before = running
+    return found
+
+
+def restore(base: dict | None, data: dict, texts: list[str]) -> State:  # pylint: disable=too-many-locals
+    """The state `dump` wrote, over the reset body `base`; its keys point at the records
+    `texts` they were made by, read when a key is repeated."""
     state = State(base)
     memo: dict[tuple, tuple] = {}             # (ecosystem, text) -> (text, version key)
 
@@ -88,8 +104,8 @@ def restore(base: dict | None, data: dict) -> State:  # pylint: disable=too-many
         advisory.withdrawn = None if withdrawn is None else tuple(withdrawn)
         advisory.bit = 1 << bit
         advisory.revisions = []
-        for day, n, texts, severity in revisions:
-            shown = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in texts]
+        for day, n, written, severity in revisions:
+            shown = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in written]
             advisory.revisions.append((day, n, [(bound(ecosystem, r["introduced"]),
                                                  bound(ecosystem, r["fixed"])) for r in shown],
                                        severity, shown))
@@ -112,8 +128,14 @@ def restore(base: dict | None, data: dict) -> State:  # pylint: disable=too-many
         deployment.freezes = [tuple(f) for f in freezes]
         deployment.setting_days = list(setting_days)
         deployment.settings = [(c, list(w)) for c, w in settings]
-        deployment.scans = [(day, n, Snapshot({(e, p): run(e, text) for e, p, text in running}))
-                            for day, n, running in scans]
+        deployment.scans, running = [], {}
+        for day, n, anew, gone in scans:
+            running = dict(running)
+            for e, p in gone:
+                del running[e, p]
+            for e, p, text in anew:
+                running[e, p] = run(e, text)
+            deployment.scans.append((day, n, Snapshot(running)))
         deployment.snapshot = deployment.scans[-1][2]
         last = deployment.scans[-1][0]
         deployment.last_scan_day = None if last == BEFORE else last
@@ -129,6 +151,8 @@ def restore(base: dict | None, data: dict) -> State:  # pylint: disable=too-many
             deployment.exposures[advisory_id] = opened
             state.current[deployment_id, advisory_id] = span
     state.plans = {day: plan for day, plan in data["plans"]}
+    state.keys = {(who, key): index for index, (who, key) in enumerate(data["keys"])}
+    state.texts = texts
     for deployment_id, advisory_id, found in data["acceptances"]:
         state.acceptances[deployment_id, advisory_id] = [tuple(a) for a in found]
         state.accepting.add(deployment_id)

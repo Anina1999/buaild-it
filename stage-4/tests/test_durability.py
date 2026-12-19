@@ -168,24 +168,27 @@ class Transfer(ServiceCase):
         c = self.client
         document = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = document["records"]                  # each is a record, as the log holds it
+        records = [json.loads(r) for r in document["records"]]      # each is a record's text
         first = {**records[0], "body": {**records[0]["body"], "version": "1.9.9"}}
-        changed = dict(document, records=[first, *records[1:]])
+        changed = dict(document, records=[canon(first), *document["records"][1:]])
         flipped = dict(document, digest="0" * 64)
-        unknown = dict(document, records=[*records, {**records[-1], "path": "/nothing", "key": "zz"}])
-        texts = dict(document, records=[canon(r) for r in records])         # stage 3's way
+        unknown = dict(document, records=[*document["records"], canon(
+            {**records[-1], "path": "/nothing", "key": "zz"})])
+        texts = dict(document, records=records)                    # records, not their text
+        broken = dict(document, state={**document["state"], "spans": "x"})
         for raw in (b"{}", b"[]", b"null", json.dumps(flipped).encode(), json.dumps(changed).encode(),
                     json.dumps(unknown).encode(), before.encode()[:-5], b"[" * 100000,
                     json.dumps({**document, "extra": 1}).encode(),
-                    json.dumps({**document, "format": "x"}).encode(), json.dumps(texts).encode()):
+                    json.dumps({**document, "format": "x"}).encode(), json.dumps(texts).encode(),
+                    json.dumps(broken).encode(), json.dumps({**document, "state": []}).encode()):
             self.refused(c.send("POST", "/_test/import", raw=raw), 422, "validation_failed")
             self.assertEqual(c.send("GET", "/_test/export").text, before)
         self.restart()
         self.assertEqual(self.client.send("GET", "/_test/export").text, before)
 
     def test_a_document_written_out_again_still_imports(self):
-        """A /4 document's records are read with their text as written; one parsed and
-        written out again (other spacing) imports the same."""
+        """A /4 document's state is read with its text as written; one parsed and written
+        out again (other spacing) imports the same."""
         busy(self)
         c = self.client
         before = c.send("GET", "/_test/export").text
@@ -203,25 +206,26 @@ class Transfer(ServiceCase):
         c = self.client
         own = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = own["records"]
+        records = [json.loads(r) for r in own["records"]]
         at = next(i for i, r in enumerate(records) if '"version":"' in r["response"])
         records[at]["response"] = records[at]["response"].replace('"version":"', '"version":"9', 1)
-        stale = dict(own, records=records)
+        texts = [*own["records"][:at], canon(records[at]), *own["records"][at + 1:]]
+        stale = dict(own, records=texts)
         self.refused(c.send("POST", "/_test/import", raw=json.dumps(stale).encode()), 422,
                      "validation_failed")
         self.assertEqual(c.send("GET", "/_test/export").text, before)
-        recomputed = dict(stale, digest=digest(canon(own["base"]), [canon(r) for r in records],
-                                               own["floor"], canon(own["state"])))
+        recomputed = dict(stale, digest=digest(canon(own["base"]), texts, own["floor"],
+                                               canon(own["state"])))
         self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(recomputed).encode()).status, 204)
-        self.assertIn(records[at], json.loads(c.send("GET", "/_test/export").text)["records"])
+        self.assertIn(texts[at], json.loads(c.send("GET", "/_test/export").text)["records"])
         # without its state, under a digest over the rest, it is replayed on trust: the same
         stateless = {k: v for k, v in own.items() if k != "state"}
-        stateless["digest"] = digest(canon(own["base"]), [canon(r) for r in own["records"]], own["floor"])
+        stateless["digest"] = digest(canon(own["base"]), own["records"], own["floor"])
         self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(stateless).encode()).status, 204)
         # a state that is not the one its records made is refused, even under a new digest
         other = json.loads(json.dumps(own["state"]))
         other["n"] += 1
-        forged = dict(own, state=other, digest=digest(canon(own["base"]), [canon(r) for r in own["records"]],
+        forged = dict(own, state=other, digest=digest(canon(own["base"]), own["records"],
                                                       own["floor"], canon(other)))
         self.refused(c.send("POST", "/_test/import", raw=json.dumps(forged).encode()), 422,
                      "validation_failed")
@@ -234,7 +238,7 @@ class Transfer(ServiceCase):
         c = self.client
         own = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = own["records"]
+        records = [json.loads(r) for r in own["records"]]
         changed = next(r for r in records if '"version":"' in r["response"])
         changed["response"] = changed["response"].replace('"version":"', '"version":"9', 1)
         document = {"format": "exposure-state/2", "base": own["base"], "records": records}
