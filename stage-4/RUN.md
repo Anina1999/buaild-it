@@ -30,5 +30,8 @@ python tests/browser/check_dashboard.py
 ```
 
 The lab (`lab/`) compares the planner with the stage's starting policy on simulated quarters
-(`lab/RESULTS.md`), checks the takeover of an earlier stage's service (`lab/takeover.py`), and
-loads the service at full size (`lab/load.py`).
+(`lab/run_lab.py`, `world_4` by default; `lab/RESULTS.md`), checks the takeover of an earlier
+stage's service (`lab/takeover.py`; the stage-3 takeover is also a unit test that runs the
+repository's `stage-3/` in its own process), loads the service at full size (`lab/load.py`,
+`--revisions` for stage 4's traffic), times import and restart at full volume
+(`lab/limits.py`), and checks rule 4 at full volume (`lab/rule4.py`).

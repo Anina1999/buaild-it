@@ -15,6 +15,7 @@ takes the most valuable per slot first.
 """
 from __future__ import annotations
 
+import bisect
 import heapq
 import time
 from dataclasses import dataclass, field
@@ -232,6 +233,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.chosen: dict[int, tuple | None] = {}
         self.closers: dict[int, list] = {}          # group -> its closing releases and their slots
         self.moves_of: dict[int, list] = {}         # group -> each closing release as a move
+        self.versions: dict[int, list] = {}         # group -> those releases' version keys
         self.no_single: dict[int, int] = {}         # group -> deployment moves it had no single for
         self.no_set: dict[int, tuple] = {}          # group -> (moves, used, shared) it had no set for
         # (group, version) -> (a requirement it breaks, its other package, in the plan then)
@@ -280,12 +282,25 @@ class Selection:  # pylint: disable=too-many-instance-attributes
             signature = self.signature(index)
             if self.no_single.get(index) == signature:
                 continue
-            for move in self.closing_moves(index):
-                if self.problem(index, move[group.key], fixed) is None:
-                    self.take(index, move)
-                    added = True
+            moves, at, taken = self.closing_moves(index), 0, False
+            while at < len(moves):
+                release = moves[at][group.key]
+                problem = self.problem(index, release, fixed)
+                if problem is None:
+                    self.take(index, moves[at])
+                    added = taken = True
                     break
-            else:
+                holder, dep, low, high = problem
+                at += 1
+                if dep == group.key and holder != group.key:
+                    # A package that keeps its version in this check requires this one inside
+                    # [low, high): the moves are oldest first, so none from `high` on is
+                    # allowed, and none below `low`.
+                    if high is not None and release[0] >= high:
+                        break
+                    if low is not None and release[0] < low:
+                        at = max(at, bisect.bisect_left(self.versions_of(index), low))
+            if not taken:
                 self.no_single[index] = signature
         return added
 
@@ -345,6 +360,15 @@ class Selection:  # pylint: disable=too-many-instance-attributes
                     return True
             self.no_set[index] = tried
         return False
+
+    def versions_of(self, index: int) -> list[tuple]:
+        """The version keys of the group's closing moves, in their order (while slots are
+        left)."""
+        found = self.versions.get(index)
+        if found is None:
+            group = self.found[index]
+            found = self.versions[index] = [move[group.key][0] for move in self.closing_moves(index)]
+        return found
 
     def closing_moves(self, index: int) -> list[Moves]:
         """The group's single moves that close one of its exposures and fit, oldest first."""
