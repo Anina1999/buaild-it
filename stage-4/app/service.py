@@ -10,6 +10,7 @@ to the moment it was made is durable: an answer never rests on a change a kill c
 """
 from __future__ import annotations
 
+import functools
 import gc
 import hashlib
 import json
@@ -104,6 +105,13 @@ def match(segments: list[str]) -> list[tuple[str, Route, list[str]]]:
         else:
             found.append((name, route, ids))
     return found
+
+
+@functools.lru_cache(maxsize=4096)
+def posts(path: str) -> tuple:
+    """The POST routes a logged path matches (a replay asks for the same paths often)."""
+    return tuple(f for f in match([unquote(s) for s in path.split("/")[1:]])
+                 if f[1].method == "POST")
 
 
 def kind(caller: str) -> str:
@@ -258,8 +266,8 @@ class App:
                 base = canon(validate.reset_body(validate.parse_json(body)))
                 state, records = self.replay(base, [], 0), []
             else:
-                document = json.loads(body)
-                base, records, floor, parsed = self.imported(document)
+                document, texts = read_document(body)
+                base, records, floor, parsed = self.imported(document, texts)
                 # its own format is trusted on its digest; an earlier stage's is replayed
                 # and every answer compared
                 state = self.replay(base, records, floor, parsed, trusted=floor is not None)
@@ -274,15 +282,17 @@ class App:
         return 204, ""
 
     def export(self) -> str:
-        """The state as a document `POST /_test/import` takes. From stage 3 on each record
-        is the text of the log's record (a JSON string), so an import can check the digest
-        and write the log without spelling every record again."""
+        """The state as a document `POST /_test/import` takes. Each record is the text of
+        the log's record, written as the JSON object it is (stage 3 wrote it as a JSON
+        string), so an import reads it once and can check the digest and write the log
+        without spelling it again."""
         return (f'{{"format":"{FORMAT}","base":{self.base or "null"},"floor":{self.floor},'
-                f'"records":[{",".join(map(json.dumps, self.records))}],'
+                f'"records":[{",".join(self.records)}],'
                 f'"digest":"{digest(self.base, self.records, self.floor)}"}}')
 
     @staticmethod
-    def imported(document) -> tuple[str | None, list[str], int | None, list | None]:
+    def imported(document, texts: list[str] | None = None
+                 ) -> tuple[str | None, list[str], int | None, list | None]:
         """The base, records, floor and parsed records of an exported document: for this
         service's format its floor and no parsed records (it replays on trust); for an
         earlier stage's no floor (it takes the highest day it accepted) and the records to
@@ -298,7 +308,13 @@ class App:
         elif "floor" in document:
             raise Invalid("a stage-1 or stage-2 document has no floor")
         base = None if document["base"] is None else canon(document["base"])
-        if floor is None:
+        if given == FORMAT:
+            if not all(isinstance(r, dict) for r in document["records"]):
+                raise Invalid("a record is not a record")
+            records = texts if texts is not None and len(texts) == len(document["records"]) \
+                and document["digest"] == digest(base, texts, floor) \
+                else [canon(r) for r in document["records"]]          # written another way
+        elif floor is None:
             records = [canon(r) for r in document["records"]]
         elif all(isinstance(r, str) for r in document["records"]):
             records = document["records"]
@@ -309,10 +325,58 @@ class App:
         if document["digest"] != digest(base, records, floor):
             raise Invalid("the document's digest does not match")
         if given == FORMAT:
-            return base, records, floor, None
+            return base, records, floor, document["records"]
         parsed = document["records"] if given != OWN_TEXT else \
             [validate.parse_json(r.encode()) for r in records]
         return base, records, None, parsed
+
+
+def read_document(body: bytes) -> tuple[object, list[str] | None]:
+    """A document's JSON value and, when it is an object holding a list `records` at its
+    top level, the text of each of those records as written (else None)."""
+    text = body.decode("utf-8")
+    decoder = json.JSONDecoder()
+    found: dict = {}
+    texts: list[str] | None = None
+    end, at = len(text), skip(text, 0)
+    if at >= end or text[at] != "{":
+        return json.loads(text), None
+    at = skip(text, at + 1)
+    while at < end and text[at] != "}":
+        name, at = decoder.raw_decode(text, at)
+        at = skip(text, at)
+        if not isinstance(name, str) or name in found or text[at] != ":":
+            raise Invalid("not a document this service exported")
+        at = skip(text, at + 1)
+        if name == "records" and text[at] == "[":
+            values, texts, at = [], [], skip(text, at + 1)
+            while text[at] != "]":
+                value, after = decoder.raw_decode(text, at)
+                values.append(value)
+                texts.append(text[at:after])
+                at = skip(text, after)
+                if text[at] == ",":
+                    at = skip(text, at + 1)
+                elif text[at] != "]":
+                    raise Invalid("not a document this service exported")
+            found[name], at = values, at + 1
+        else:
+            found[name], at = decoder.raw_decode(text, at)
+        at = skip(text, at)
+        if text[at] == ",":
+            at = skip(text, at + 1)
+        elif text[at] != "}":
+            raise Invalid("not a document this service exported")
+    if skip(text, at + 1) != end:
+        raise Invalid("not a document this service exported")
+    return found, texts
+
+
+def skip(text: str, at: int) -> int:
+    """The first position from `at` that is not JSON whitespace."""
+    while at < len(text) and text[at] in " \t\n\r":
+        at += 1
+    return at
 
 
 def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: dict) -> str:
@@ -470,8 +534,7 @@ def redo(state: State, record, trusted: bool = False) -> None:
             or not isinstance(who, str) or not (who in ("feed", "scanner", "ops") or (
                 kind(who) == "team" and who.split(":", 1)[1] in state.teams)):
         raise ReplayError("a record is malformed")
-    found = [f for f in match([unquote(s) for s in path.split("/")[1:]])
-             if f[1].method == "POST"]
+    found = posts(path)
     if len(found) != 1 or kind(who) not in found[0][1].callers:
         raise ReplayError("a record names no endpoint its caller may call")
     name, _, ids = found[0]

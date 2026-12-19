@@ -22,6 +22,7 @@ class Package:  # pylint: disable=too-many-instance-attributes
     def __init__(self, ecosystem: str, name: str):
         self.ecosystem, self.name = ecosystem, name
         self.released: dict[tuple, str] = {}          # version key -> text as released
+        self.spellings: dict[str, tuple] = {}         # a text naming a release -> its key
         self.yanked: set[tuple] = set()               # keys of yanked releases
         # version key -> ((dependency (ecosystem, name), low key, high key), ...), stage 3
         self.requires: dict[tuple, tuple] = {}

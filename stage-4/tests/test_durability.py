@@ -168,20 +168,31 @@ class Transfer(ServiceCase):
         c = self.client
         document = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = [json.loads(r) for r in document["records"]]      # each is a record's text
+        records = document["records"]                  # each is a record, as the log holds it
         first = {**records[0], "body": {**records[0]["body"], "version": "1.9.9"}}
-        changed = dict(document, records=[canon(first), *document["records"][1:]])
+        changed = dict(document, records=[first, *records[1:]])
         flipped = dict(document, digest="0" * 64)
-        unknown = dict(document, records=[*document["records"], canon(
-            {**records[-1], "path": "/nothing", "key": "zz"})])
+        unknown = dict(document, records=[*records, {**records[-1], "path": "/nothing", "key": "zz"}])
+        texts = dict(document, records=[canon(r) for r in records])         # stage 3's way
         for raw in (b"{}", b"[]", b"null", json.dumps(flipped).encode(), json.dumps(changed).encode(),
                     json.dumps(unknown).encode(), before.encode()[:-5], b"[" * 100000,
                     json.dumps({**document, "extra": 1}).encode(),
-                    json.dumps({**document, "format": "x"}).encode()):
+                    json.dumps({**document, "format": "x"}).encode(), json.dumps(texts).encode()):
             self.refused(c.send("POST", "/_test/import", raw=raw), 422, "validation_failed")
             self.assertEqual(c.send("GET", "/_test/export").text, before)
         self.restart()
         self.assertEqual(self.client.send("GET", "/_test/export").text, before)
+
+    def test_a_document_written_out_again_still_imports(self):
+        """A /4 document's records are read with their text as written; one parsed and
+        written out again (other spacing) imports the same."""
+        busy(self)
+        c = self.client
+        before = c.send("GET", "/_test/export").text
+        again = json.dumps(json.loads(before), indent=1)
+        self.assertNotEqual(again, before)
+        self.assertEqual(c.send("POST", "/_test/import", raw=again.encode()).status, 204)
+        self.assertEqual(c.send("GET", "/_test/export").text, before)
 
     def test_this_services_own_format_is_checked_by_its_digest_not_authenticated(self):
         """A document in this service's own format is replayed on trust once its digest
@@ -192,17 +203,17 @@ class Transfer(ServiceCase):
         c = self.client
         own = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = [json.loads(r) for r in own["records"]]
+        records = own["records"]
         at = next(i for i, r in enumerate(records) if '"version":"' in r["response"])
         records[at]["response"] = records[at]["response"].replace('"version":"', '"version":"9', 1)
-        texts = [*own["records"][:at], canon(records[at]), *own["records"][at + 1:]]
-        stale = dict(own, records=texts)
+        stale = dict(own, records=records)
         self.refused(c.send("POST", "/_test/import", raw=json.dumps(stale).encode()), 422,
                      "validation_failed")
         self.assertEqual(c.send("GET", "/_test/export").text, before)
-        recomputed = dict(stale, digest=digest(canon(own["base"]), texts, own["floor"]))
+        recomputed = dict(stale, digest=digest(canon(own["base"]), [canon(r) for r in records],
+                                               own["floor"]))
         self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(recomputed).encode()).status, 204)
-        self.assertIn(texts[at], json.loads(c.send("GET", "/_test/export").text)["records"])
+        self.assertIn(records[at], json.loads(c.send("GET", "/_test/export").text)["records"])
 
     def test_a_recomputed_digest_does_not_pass_a_changed_record_of_an_earlier_stage(self):
         """An earlier stage's document is replayed and every answer compared, so a changed
@@ -212,7 +223,7 @@ class Transfer(ServiceCase):
         c = self.client
         own = json.loads(c.send("GET", "/_test/export").text)
         before = c.send("GET", "/_test/export").text
-        records = [json.loads(r) for r in own["records"]]
+        records = own["records"]
         changed = next(r for r in records if '"version":"' in r["response"])
         changed["response"] = changed["response"].replace('"version":"', '"version":"9', 1)
         document = {"format": "exposure-state/2", "base": own["base"], "records": records}

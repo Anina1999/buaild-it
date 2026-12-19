@@ -398,7 +398,7 @@ class Takeover(ServiceCase):
         c.post("/tokens", OPS, {"role": "feed", "token": "feed-2", "day": 1})
         document = json.loads(c.send("GET", "/_test/export").text)
         records = []
-        for record in map(json.loads, document["records"]):
+        for record in document["records"]:
             response = json.loads(record["response"])
             records.append(json.loads(canon({**record, "response": json.dumps(strip(response), separators=(",", ":"))})))
         records = [canon(r) for r in records]

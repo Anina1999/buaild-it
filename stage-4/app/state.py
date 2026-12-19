@@ -345,10 +345,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """The package and version key of the released version a body names, or
         `unknown_release`."""
         kind = body.get("ecosystem", "plain")
-        version = versions.key(kind, body["version"])
         known = self.packages.get((kind, body["package"]))
-        if known is None or version not in known.released:
-            raise Refusal(409, "unknown_release", "that package and version are not released")
+        version = None if known is None else known.spellings.get(body["version"])
+        if version is None:
+            version = versions.key(kind, body["version"])
+            if known is None or version not in known.released:
+                raise Refusal(409, "unknown_release", "that package and version are not released")
+            known.spellings[body["version"]] = version      # a release stays released
         return known, version
 
     def needs(self, key: tuple[str, str], version: tuple) -> tuple:
@@ -417,9 +420,13 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """Open and close the advisory's exposures on every deployment that runs its package,
         by its current ranges, at the latest moment, dated `day`."""
         package = self.packages[advisory.key]
+        covered: dict[tuple, bool] = {}                     # version key -> inside it now
         for deployment_id in sorted(self.runs.get(advisory.key, ())):
             deployment = self.deployments[deployment_id]
-            covers = bool(package.mask(deployment.running[advisory.key][1]) & advisory.bit)
+            version = deployment.running[advisory.key][1]
+            covers = covered.get(version)
+            if covers is None:
+                covers = covered[version] = bool(package.mask(version) & advisory.bit)
             held = advisory.advisory_id in deployment.exposures
             if covers and not held:
                 self.open(deployment, advisory.advisory_id, day)
