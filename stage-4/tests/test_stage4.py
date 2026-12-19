@@ -323,6 +323,15 @@ class Timeline(unittest.TestCase):
                     send("/acceptances", OPS, body, "accept")
                 else:
                     send("/plans", OPS, {"day": day, "slots": rng.randint(0, 3)}, "plan")
+                if rng.random() < 0.3:          # reads now fill the caches that later requests change
+                    top = ref.highest()
+                    as_of = rng.randint(0, top)
+                    known = rng.choice((None, rng.randint(as_of, top)))
+                    params = {"as_of": as_of, **({} if known is None else {"known": known})}
+                    self.assertEqual(c.get("/summary", OPS, **params).json,
+                                     ref.summary(as_of, known), (seed, "midway", params))
+                    self.assertEqual(c.get("/exposures", OPS, limit=500, **params).json["exposures"],
+                                     ref.exposures(as_of, known), (seed, "midway", params))
             self.compare(c, ref, seed)
             # the same after a restart (the log replayed) and after export and import
             app.log.close()

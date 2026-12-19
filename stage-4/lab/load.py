@@ -272,6 +272,8 @@ def measure(api: Http, built: dict) -> None:
     slowest = max(api.call("GET", f"/deployments/{d['deployment_id']}?as_of=90", OPS)[2]
                   for d in built["deployments"])
     report("300 deployments as of day 90", slowest < 0.5, f"slowest {slowest:.3f} s")
+    if built["revisions"]:
+        known_reads(api, day)
     results = check_burst("50 reads of one past day", burst(
         lambda i: api.call("GET", f"/exposures?limit=500&as_of={40 + i % 2}", OPS)), lambda r: r[0] == 200)
     report("... they agree", len({json.dumps(r[1]) for r in results[0::2]}) == 1
@@ -345,13 +347,55 @@ def measure(api: Http, built: dict) -> None:
     refused = {r[1]["error"]["code"] for r in results if isinstance(r, tuple) and r[0] != 201}
     report("... refusals are stale_time", bool(accepted) and refused <= {"stale_time"},
            f"{len(accepted)} accepted, refusals {refused}")
-    status, document, took = api.call("GET", "/_test/export", timeout_ok=10)
-    raw = json.dumps(document).encode()
-    report("export", status == 200 and took < 5, f"{took:.3f} s, {len(raw) / 1e6:.1f} MB")
+    if built["revisions"]:
+        late_burst(api, day)
+    started = time.monotonic()
+    conn = api.conn()
+    conn.request("GET", "/_test/export")
+    response = conn.getresponse()
+    raw, status, took = response.read(), response.status, time.monotonic() - started
+    document = json.loads(raw)                     # sent back as it came, as a client would
+    report("export", status == 200 and took < 10, f"{took:.3f} s, {len(raw) / 1e6:.1f} MB")
     status, _, took = api.call("POST", "/_test/import", body=raw, timeout_ok=10)
-    report("import", status == 204 and took < 5, f"{took:.3f} s")
+    report("import", status == 204 and took < 10, f"{took:.3f} s")
     status, again, _ = api.call("GET", "/_test/export", timeout_ok=10)
     report("import gives back the export", again == document, "")
+
+
+def known_reads(api: Http, day: int) -> None:
+    """Stage 4: what was known about a past day at the end of a later one."""
+    for past, known in ((20, 25), (90, 95), (150, 160), (170, day - 1)):
+        query = f"as_of={past}&known={known}"
+        status, page, took = api.call("GET", f"/exposures?limit=500&{query}", OPS)
+        report(f"exposures as of day {past} known on {known}, page of 500",
+               status == 200 and took < 0.5, f"{took:.3f} s, {len(page['exposures'])} rows")
+        status, _, took = api.call("GET", f"/exposures?limit=1&after=d150/ADV-0300&{query}", OPS)
+        report(f"... page of 1", status == 200 and took < 0.5, f"{took:.3f} s")
+        status, _, took = api.call("GET", f"/summary?{query}", OPS)
+        report(f"... summary", status == 200 and took < 0.5, f"{took:.3f} s")
+    results = check_burst("50 reads of what was known", burst(
+        lambda i: api.call("GET", f"/summary?as_of={100 + i % 3}&known={120 + i % 5}", OPS)),
+        lambda r: r[0] == 200)
+    report("... they agree", len({json.dumps(r[1]) for r in results
+                                  if isinstance(r, tuple) and r[0] == 200}) <= 15, "")
+
+
+def late_burst(api: Http, day: int) -> None:
+    """Stage 4: 50 late scans of one deployment at once, 1 to 14 days back, each applied
+    once in some order; and acceptances of open exposures."""
+    running = api.call("GET", "/deployments/d001", OPS)[1]["deployment"]["packages"]
+    day = api.call("GET", "/summary", OPS)[1]["day"]              # the highest day now
+    check_burst("50 late scans of one deployment", burst(
+        lambda i: api.call("POST", "/deployments/d001/scans", SCANNER, {
+            "day": day - 1 - i % 14, "packages": running if i % 2 else running[1:]}, "auto")),
+        lambda r: r[0] == 200)
+    status, summary, _ = api.call("GET", "/summary", OPS)
+    report("... the highest day stays", status == 200 and summary["day"] == day, str(summary["day"]))
+    rows = api.call("GET", "/exposures?limit=50", OPS)[1]["exposures"]
+    check_burst("50 acceptances", burst(lambda i: api.call("POST", "/acceptances", OPS, {
+        "deployment_id": rows[i % len(rows)]["deployment_id"],
+        "advisory_id": rows[i % len(rows)]["advisory_id"], "until": day + 30, "day": day}, "auto")),
+        lambda r: r[0] in (201, 409))
 
 
 def check_burst(name, results, good):
@@ -386,7 +430,7 @@ def restart(api: Http, container: str) -> None:
             break
         time.sleep(0.1)
     took = time.monotonic() - started
-    report("restart over full state to /health", took < 20, f"{took:.1f} s")
+    report("restart over full state to /health", took < 60, f"{took:.1f} s (aim 20 s)")
     after = {path: api.call("GET", path, OPS, timeout_ok=10)[1] for path in before}
     report("reads equal after the kill", after == before, "")
 
@@ -397,10 +441,11 @@ def main() -> None:
     parser.add_argument("--shape", choices=("spread", "skewed", "wide"), default="spread")
     parser.add_argument("--container")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--revisions", action="store_true", help="stage 4's traffic too")
     args = parser.parse_args()
     api = Http(args.base)
     started = time.monotonic()
-    built = build(api, args.shape, random.Random(args.seed))
+    built = build(api, args.shape, random.Random(args.seed), args.revisions)
     print(f"built {args.shape} in {time.monotonic() - started:.0f} s; slowest call {api.slowest:.3f} s",
           flush=True)
     measure(api, built)

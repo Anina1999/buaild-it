@@ -1,162 +1,164 @@
-# Lab results, stage 3 — the planner against stage 3's starting policy
+# Lab results, stage 4 — the planner against stage 4's starting policy, and the limits
 
-Plan unit U7. Each row plays one seeded quarter of the kickoff's `world_3.make_quarter`
-(requirements between packages, bundle waves in the `shared` and `staggered` profiles)
-against the service in process (`lab/inprocess.py`, fsync skipped), ends with
-`world_3.audit` (which reads the past too: exposures, summary and every deployment as of
-the first day, every seventh and the day before the last), and scores with the judges'
-`held.quarter_score(loss, start_loss)`. `start_loss` is the same quarter played with
-`planner.baseline`, stage 3's starting policy read literally (plan D9): the walk restarted
-after every addition, then the fewest-upgrade set of the first exposure a set closes. The
-held quarters' key is not in the stage material, so these seeds stand in for it.
+Plan units U5 (import and restart), U7 (the lab) and U8 (load). Stage 3's results, the
+planner's history and its tuning stay in `stage-3/lab/RESULTS.md`; the planner's policy is
+stage 3's, with stage 4's accepted exposures (below).
 
 ## How to run
 
-From `stage-3/`, with the kickoff's virtualenv:
+From `stage-4/`, with the kickoff's virtualenv:
 
 ```sh
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-106
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-103 --profile shared
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 201 --size largest
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-104 --world 2
-python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 1-4 --control
+python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-106 --control
+python lab/run_lab.py --test-dir ... --seeds 101-103 --profile interrupted   # or shared, staggered
+python lab/run_lab.py --test-dir ... --seeds 201 --size largest
+python lab/run_lab.py --test-dir ... --seeds 101-104 --world 3              # or --world 2
 ```
 
-Rule 4 at full volume, in the image (`lab/rule4.py`; `--shape spread|wide`, `--seed`):
+Import and restart at full volume, in the image (`lab/limits.py`; the repository mounted at
+`/repo`, an output folder at `/out`):
 
 ```sh
-docker run --rm --network none --cpus 2 -v "$PWD":/stage -w /stage <image> python lab/rule4.py --shape wide
+docker run --rm --network none --cpus 2 --memory 3g -v <repo>:/repo -v <out>:/out -w /repo/stage-4 <image> \
+    python lab/limits.py build --shape skewed --revisions --save /out/s4-skewed.json
+... python lab/limits.py build --shape spread --service /repo/stage-3 --save /out/s3-spread.json
+... python lab/limits.py time /out/s4-skewed.json --repeats 1
 ```
 
-## Chosen policy
+The load check (`lab/load.py --revisions` against a running container) and rule 4 at full
+volume (`lab/rule4.py`) are run as in stage 3.
 
-`planner.Regret(slack=6, lam=0.0)`, `cells=32`, `glance=3`, `budget=0.05` s, `nodes=200`,
-`glimpse=0.2` s, `stop=0.3` s, `limit=0.8` s (the defaults in `app/planner.py`). Each group
-(a windowed, unfrozen deployment and a package with a closable exposure) is ranked by an
-estimate (its best single move among its newest 3 closing versions); when it reaches the top
-of the heap its sets are searched (`bundles.complete`, each search for value stopped at 200
-partial sets) and valued over the deployment's next unfrozen window plus 6 days, net of what
-the new versions open. A set that opens a shared slot also counts what other deployments
-gain by joining it free. Choosing by value ends at 0.3 s; then, while slots remain, rule
-4's sweep adds every allowed single closing move, to the end whatever the clock (review
-R1, cycle 3), then searches exactly for sets of several moves until 0.8 s.
+## Policy (D12)
 
-The table below was played at commit 1925c11, whose sweep stopped single moves at 0.7 s and
-sets at 0.5 s. The review fixes changed only rule 4's sweep: closing releases cached per
-group, groups with no single move or no set not searched again while nothing changed for
-them, set searches skipped when the first broken requirement cannot be mended, sets until
-0.8 s (4f36229), and single moves with no deadline at all, checked by only the
-requirements of and on the moved package (`bundles.broken_by`, which reports a broken
-requirement exactly when `bundles.broken` does) (cycle 3). On these quarters no plan came
-near 0.7 s (slowest call 0.314 s), so no deadline of the sweep was reached and the changes
-alter only how fast it decides.
+`planner.Regret` with stage 3's defaults (`slack=6`, `lam=0.0`, `cells=32`, `glance=3`,
+`budget=0.05` s, `nodes=200`, `glimpse=0.2` s, `stop=0.3` s, `limit=0.8` s for sets; single
+moves swept to the end). Stage 4 changes what is owed, not how plans are chosen: an
+exposure accepted on the plan's day is left out of the groups (rule 4 does not count it,
+DW29) and weighs nothing; a move that keeps an accepted exposure open is not counted as
+opening a new one; weights and fix-by days follow the advisory's current severity.
+`planner.baseline` is stage 3's walk with accepted exposures left off the list (DW34). The
+blocked-team signal of D12(5) was not built: the control below shows no loss to recover.
 
-## Open limits (review of stage 3, rulings of the Delivery Manager)
+## Held-out quarters (`world_4`, not used for tuning)
 
-- Rule 4 at volume (review R1). Single closing moves are swept to the end, whatever the
-  clock, so no plan with slots left leaves one out; only the exact search for sets of
-  several moves stops at 0.8 s. `lab/rule4.py` checks it in the image (python 3.12,
-  `--cpus 2`, no network): it builds the full volume, imports the export into a fresh
-  service and asks for the first plans after the import at `slots` 36, 100 and 1000, three
-  times, the order turned so each is the very first once, then checks every unmoved group
-  for an allowed single closing move that fits. At the commit of cycle 3 none was left out,
-  on four states: `spread` seed 7 (3,141-3,448 groups) and seed 101 (3,370-3,727 groups;
-  the state where review cycle 2 found 0 of 36 slots used on day 181, now 36), and `wide`
-  (7,740 groups: every window open, nearly every pair exposed; the legal maximum is
-  300 x 30 = 9,000 pairs). Plans at 36 and 100 slots answered in 0.38-1.38 s, at 1000
-  slots in 0.69-1.40 s (`spread`) and 1.36-3.15 s (`wide`, 820 single moves in one plan).
-  With every deadline passed (single moves alone) a plan took 0.20-0.98 s on `spread` and,
-  at 1000 slots on `wide`, 3.02 s (one run). The same work varied up to threefold between
-  runs on this host. So a plan can exceed 1 s when hundreds of slots are left for
-  thousands of groups; rule 4 is kept over the latency there, by ruling. Exact searches for
-  sets past 0.8 s stay best-effort at that volume. At the simulator's scale (`slots` at most
-  36) every quarter in five lab runs passed rule 4.
-- Import at volume (review R2). `POST /_test/import` of a synthetic 180-day full-volume
-  export takes about 11 s (spread shape) and 25 s (skewed shape) in the image, against the
-  10 s limit. Restart over the same states takes 12-24 s (limit 60 s).
-- 50 concurrent plans for 50 different days at full volume take 2-3 s (the residue of
-  stages 1 and 2).
+Each row plays one seeded quarter of the kickoff's `world_4.make_quarter` (amendments,
+withdrawals, flags found late, late scans, acceptances, failed upgrades; `interrupted`:
+half the teams away four days in twelve) against the service in process, ends with
+`world_4.audit` (every record, the summary, reads of the past, and every stored
+`(known, as_of)` pair), and scores with `held.quarter_score(loss, start_loss)`, where
+`start_loss` is the same quarter played with `planner.baseline`.
 
-## Import of this service's own documents: digest-checked, not authenticated
+| seed | size, profile | start_loss (baseline) | loss (chosen) | score | slowest plan s | broke |
+|---|---|---|---|---|---|---|
+| 101 | default | 220185377 | 98529799 | 55.3 | 0.248 | |
+| 102 | default | 372378512 | 92147569 | 75.3 | 0.317 | |
+| 103 | default | 238546021 | 66955678 | 71.9 | 0.122 | |
+| 104 | default | 168584217 | 73032603 | 56.7 | 0.122 | |
+| 105 | default | 457689799 | 100086207 | 78.1 | 0.309 | |
+| 106 | default | 267631064 | 110134119 | 58.8 | 0.170 | |
+| 101 | default shared | 310225037 | 104527247 | 66.3 | 0.259 | |
+| 102 | default shared | 492931597 | 85268296 | 82.7 | 0.160 | |
+| 103 | default shared | 326419572 | 71474222 | 78.1 | 0.198 | |
+| 101 | default staggered | 300784133 | 106142126 | 64.7 | 0.296 | |
+| 102 | default staggered | 483360593 | 97263700 | 79.9 | 0.317 | |
+| 103 | default staggered | 315293788 | 70042930 | 77.8 | 0.123 | |
+| 101 | default interrupted | 331109720 | 123286900 | 62.8 | 0.313 | |
+| 102 | default interrupted | 511570632 | 109981475 | 78.5 | 0.308 | |
+| 103 | default interrupted | 363305277 | 93754819 | 74.2 | 0.314 | |
+| 201 | largest | 1235841921 | 384692568 | 68.9 | 0.312 | |
+| 202 | largest interrupted | 1635240509 | 576350172 | 64.8 | 0.347 | |
 
-A document in this service's own format (`exposure-state/3`) is replayed on trust: its
-digest over the base, the records (as their log text) and the floor is checked, and its
-records are applied without being validated or answered again; a refusal only takes its
-key. A `/3` document with a stale digest, a wrong format, an extra or missing member, a
-record that is not text, a truncated body, or any other change that does not carry a digest
-recomputed over it is `422` and changes nothing. The digest is a SHA-256 checksum that
-anyone can recompute, not a signature: it shows the document is whole, not who produced
-it. So a `/3` document whose records or statuses are altered *and* whose digest is
-recomputed over them is accepted and changes the state (review R5; the one weakening
-against plan D11, pinned by
-`test_this_services_own_format_is_checked_by_its_digest_not_authenticated`). A document of
-an earlier stage (`exposure-state/1` or `/2`) is replayed and every answer compared, so
-the same alteration there is `422`. Restart replays the service's own log the same way as
-a `/3` document.
+Mean score 66.0 (6 standard), 75.7 (3 shared), 74.1 (3 staggered), 71.8 (3 interrupted), 68.9 and 64.8 (largest).
+Every quarter passed `audit` for every policy (no `WorldError`), and on no row is the
+chosen policy's loss above the baseline's. The baseline's own plans took up to 27 s at the
+default size and 49 s at the largest (it is the lab's reference, never shipped).
 
-## Held-out quarters (not used for tuning)
+Control: the chosen policy blind to acceptances (every exposure owed), on the six standard
+quarters: 55.3, 74.9, 72.2, 56.0, 78.0, 59.5 (mean 66.0, the chosen policy's too); it also
+passed every audit. Leaving accepted exposures off the obligation is what the spec says
+rule 4 means (DW29); it changes losses only within noise here.
 
-| seed | size, profile | start_loss (baseline) | loss (chosen) | score | broke |
-|---|---|---|---|---|---|
-| 101 | default | 214369797 | 83813556 | 60.9 | |
-| 102 | default | 335660615 | 68784376 | 79.5 | |
-| 103 | default | 170150028 | 46890164 | 72.4 | |
-| 104 | default | 154359368 | 59112284 | 61.7 | |
-| 105 | default | 450274301 | 89054797 | 80.2 | |
-| 106 | default | 232035062 | 82864094 | 64.3 | |
-| 101 | default shared | 307058522 | 83830715 | 72.7 | |
-| 102 | default shared | 448422297 | 62012831 | 86.2 | |
-| 103 | default shared | 266411048 | 42791277 | 83.9 | |
-| 101 | default staggered | 300307732 | 88298337 | 70.6 | |
-| 102 | default staggered | 454678755 | 69692059 | 84.7 | |
-| 103 | default staggered | 261333393 | 47741015 | 81.7 | |
-| 201 | largest | 1113503579 | 296762570 | 73.3 | |
-| 202 | largest shared | 1473537031 | 380796745 | 74.2 | |
+## Earlier stages still hold
 
-Mean score 69.8 (6 standard), 80.9 (3 shared), 79.0 (3 staggered), 73.3 and 74.2 (largest).
-Every quarter passed `audit` for both policies; on no quarter is the chosen policy's loss
-above the baseline's. Acceptance of plan U7 holds. The slowest call of the chosen policy in
-process was 0.314 s (three quarters played in parallel).
+The same service on `world_3` and `world_2` quarters, against stage 3's table:
 
-## Stage 2 still holds (DW26)
-
-The same service on `world_2` quarters (no requirements), against stage 2's own table:
-
-| seed | start_loss | loss | score | stage 2's score |
+| world, seed | start_loss | loss | score | stage 3's score |
 |---|---|---|---|---|
-| 101 | 53325461 | 22479141 | 57.8 | 57.8 |
-| 102 | 53676761 | 20221310 | 62.3 | 62.2 |
-| 103 | 53979363 | 18975301 | 64.8 | 64.8 |
-| 104 | 50462466 | 18969880 | 62.4 | 62.4 |
+| world_3, 101 | 214369797 | 83589722 | 61.0 | 60.9 |
+| world_3, 102 | 335660615 | 69394487 | 79.3 | 79.5 |
+| world_3, 103 | 170150028 | 46849135 | 72.5 | 72.4 |
+| world_3, 104 | 154359368 | 58870899 | 61.9 | 61.7 |
+| world_2, 101 | 53325461 | 22479141 | 57.8 | 57.8 |
+| world_2, 102 | 53676761 | 20221310 | 62.3 | 62.3 |
+| world_2, 103 | 53979363 | 18975301 | 64.8 | 64.8 |
+| world_2, 104 | 50462466 | 18969880 | 62.4 | 62.4 |
 
-## What the requirements demand (control)
+## Import and restart at full volume (DW4, plan D11, U5(h))
 
-The control plays the chosen policy blind to requirements (every set a single move). On
-seeds 1–4 it breaks rule 3 within the first week on every quarter (`WorldError: day 3: d033:
-plain/lib009 1.4.0 requires plain/lib005 in {...}, which would run 1.3.1`): it scores 0.
+Synthetic 180-day exports at the §2 volume (`lab/load.py`'s builder; 300 deployments of 30
+packages, 100 packages, 3,000 releases, 600 advisories), with stage 4's traffic (every
+advisory amended or withdrawn, flags dated back, 8 % of scans 1-14 days late,
+acceptances): spread (15,706 records) and skewed (one heron package carrying every
+advisory and most releases; 16,508 records). Each import and the restart after it ran in a
+new container of the image (`--cpus 2 --memory 3g`, no network), on a host whose speed
+varied about 2.5 times between quiet phases; every run is listed.
 
-## Tuning (seeds 1–4, standard, an earlier build of the planner)
+| document | import, s | restart, s | limit |
+|---|---|---|---|
+| `/4` spread, with its state (61.0 MiB) | 4.73, 5.05, 5.18 | 11.53, 10.53, 13.88 | import 10, restart 60 |
+| `/4` skewed, with its state (69.3 MiB) | 6.52, 6.15, 6.15 | 21.02, 22.59, 21.24 | import 10, restart 60 |
+| `/3` spread, from the repository's `stage-3/` (56.6 MiB), fully verified | 11.26, 28.80 | 9.56, 12.71 | import 10 (open, below) |
 
-Mean score over the four quarters, every quarter audited: slack=2 59.3, slack=4 59.9,
-slack=6 59.7, slack=10 59.7 — a plateau; slack 6 (stage 2's) was kept.
+What got there, measured step by step on the skewed shape (import, fresh container, same
+host phase where compared):
 
-## What the earlier held-out runs found, and what changed
+- Stage 4's first build replayed every record on trust: 34-50 s (a busy host), 15-16 s
+  quiet. The profile: a late scan reworked its deployment from its first scan (32 s of a
+  profiled 114 s), JSON read twice (records were JSON text inside JSON strings), a
+  package's version cells rebuilt whole after every advisory change (906 rebuilds, 10.5 s
+  of a profiled 26 s), every advisory of the hot package checked range by range in a
+  rework.
+- A late scan now reworks its deployment from its own day (the account up to that day
+  stands); each package keeps its advisories' events in moment order; an advisory
+  unchanged since the late day covers what the package's cells say now. Cells are cut and
+  painted in place. Spellings, routes and coverage are cached. Masks decode a byte at a
+  time. Replayed on trust, spread then took 4.6-8.2 s (fast host phase) and 11.5-14.5 s
+  (slow), skewed 20-24 s (slow): still over the limit.
+- So (the Delivery Manager's pre-ruling (a)) a `/4` document now carries the state its
+  records made (`app/snapshot.py`), and import restores it instead of replaying. The
+  records are kept as their log texts (JSON strings, read by the C decoder in one pass, not
+  one by one); the keys table is restored in record order and each key answered from its
+  record only when repeated; scans are written as what changed from the scan before.
 
-The same seeds were played five times: the first three runs each found something; the
-fourth and fifth passed, the fifth (on the final code, where nothing in the value phase
-searches after its deadline) is the table above.
-- Third run: seed 202 (largest shared) broke rule 4 on day 179: the sweep spent its time
-  on exact set searches before single moves. The sweep now adds every single move first.
-- Between runs the full-size load check (U8) made plans cheaper and bounded: estimates look
-  at 3 versions for at most 0.2 s, value until 0.3 s, sets until 0.5 s, single moves until
-  0.7 s.
+## Import paths and what they trust
 
-The first held-out run used a planner whose plans answered by 0.6 s.
-- Seed 201 (largest) broke rule 4 on day 131: the deadline cut a plan before its rule-4
-  sweep while a single upgrade would have closed an exposure. The planner now stops
-  choosing by value at 0.45 s and always runs the sweep, single moves first.
-- On `world_2` quarters it lost to stage 2 (50.9 / 56.2 / 60.7 / 54.7): it valued a shared
-  slot by one deployment's gain. A set opening a shared slot now counts the others' too.
-- Before that, plans at the largest size took up to 118 s: a search for a set that does
-  not exist is exhaustive. Searches for value now stop at 200 partial sets and reuse their
-  answers; only rule 4's sweep searches to the end.
+- **This service's own format, `exposure-state/4`, with its state:** the digest over the
+  base, the records (their log texts), the floor and the state's text is checked; the
+  state is restored, the records written to the log. A state that does not have one
+  request, one idempotency key and one ordinal per record, or another floor, is `422`. The
+  records stay the source of truth: a restart replays the log (on trust, as stage 3), not
+  the state. A `/4` document without a state is replayed on trust, as stage 3 did its own.
+- **Digest-checked, not authenticated (review R5 of stage 3, plan D11's one weakening):**
+  the digest is a SHA-256 checksum anyone can recompute. A `/4` document whose records or
+  state are altered and whose digest is recomputed over them is accepted when it is
+  well-formed and consistent as above (pinned by
+  `test_this_services_own_format_is_checked_by_its_digest_not_authenticated`); a stale
+  digest, a wrong format, a record that is not text, a truncated body or an inconsistent
+  state is `422` and changes nothing.
+- **Earlier formats, `/1`, `/2`, `/3`:** replayed with every answer rendered and compared
+  (equal text first, the projection on a difference: `"ecosystem": "plain"`,
+  `"requires": []`, `"amended_day": null` and `"withdrawn_day": null` are what earlier
+  stages never wrote), so an altered record under a recomputed digest is `422` for them;
+  a repeat answers the text the earlier stage logged (DW32). The floor is the highest day
+  the document accepted: a scan dated before it is `409 stale_time`, `as_of` and `known`
+  before it `422` (DW33).
+
+## Open limits
+
+- `/3` takeover import at full volume (verified, as ruled): 11.3 s and 28.8 s against the
+  10 s limit, on the host's quiet phase and a slow one. The Delivery Manager ruled this an
+  open finding, not a blocker, while the path stays fully verified (ruling (b)).
+- Restart is a trusted replay of the log: 10-23 s at full volume, under the 60 s limit, above
+  the 20 s aimed at.
+- Plans: stage 3's limits carry over (single moves of rule 4 swept to the end; at 1000
+  slots on very wide fleets a plan can take over 1 s; `stage-3/lab/RESULTS.md`).

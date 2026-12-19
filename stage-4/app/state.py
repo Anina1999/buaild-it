@@ -38,7 +38,8 @@ BEFORE = -1                                            # the day of what the res
 LATER = float("inf")                                   # the closing day of an open exposure;
                                                        # the cut that sees everything
 LATE = 14                                              # stage 4: how far back a scan may be dated
-CACHED_DAYS = 4                                        # past (day, cut) exposure lists kept
+CACHED_DAYS = 16                                       # past (day, cut) exposure lists kept
+CACHED_SUMMARIES = 64                                  # past (day, cut) summaries kept
 
 
 class Refusal(Exception):
@@ -267,6 +268,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.current: dict[tuple[str, str], list] = {}      # open exposure -> its span
         self._days: OrderedDict[tuple, list] = OrderedDict()   # (past day, cut) -> exposures
         self._rows: dict[tuple, dict[int, dict]] = {}          # (past day, cut) -> records
+        self._summaries: OrderedDict[tuple, dict] = OrderedDict()   # (past day, cut) -> summary
+        # past day -> the spans open at its end in some account, living or dead (as many as
+        # the spans there are now; a late scan adds some)
+        self._spans_of: OrderedDict[int, list] = OrderedDict()
 
     # ---- moments (stage 4) ---------------------------------------------------------------
 
@@ -297,10 +302,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return found
 
     def forget(self) -> None:
-        """Drop the kept past days as known now: a late scan or flag can change them."""
+        """Drop the kept past days as known now: a late scan or flag can change them (and a
+        late scan the spans a past day can hold)."""
         for key in [k for k in self._days if k[1] == LATER]:
             del self._days[key]
             self._rows.pop(key, None)
+        for key in [k for k in self._summaries if k[1] == LATER]:
+            del self._summaries[key]
+        self._spans_of.clear()
 
     # ---- callers (spec §5) ---------------------------------------------------------------
 
@@ -564,7 +573,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for day, m, what, thing in events:
             if what == 0:
                 check = set()
-                for key in thing.running.keys() | running.keys():
+                for key in sorted(thing.running.keys() | running.keys()):   # one order, any process
                     old, new = running.get(key), thing.running.get(key)
                     if old is not None and new is not None and old[1] == new[1]:
                         continue
@@ -791,8 +800,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         key = (day, cut)
         found = self._days.get(key)
         if found is None:
-            found = sorted((d, a, opened) for opened, closed, d, a, born, dead in self.spans
-                           if opened <= day < closed and born < cut <= dead)
+            candidates = self._spans_of.get(day)
+            if candidates is None:
+                candidates = self._spans_of[day] = [span for span in self.spans
+                                                    if span[0] <= day < span[1]]
+                if len(self._spans_of) > CACHED_DAYS // 2:
+                    self._spans_of.popitem(last=False)
+            found = sorted((d, a, opened) for opened, _, d, a, born, dead in candidates
+                           if born < cut <= dead)
             self._days[key] = found
             self._rows[key] = {}
             if len(self._days) > CACHED_DAYS:
@@ -847,24 +862,37 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                      for a, opened in self.deployments[d].exposures.items())
             criticality = {d: self.deployments[d].criticality for d in self.order}
         else:
+            kept = self._summaries.get((day, cut))
+            if kept is not None:
+                self._summaries.move_to_end((day, cut))
+                return dict(kept)
             pairs = self.open_at(day, cut)
             criticality = {d: self.deployments[d].criticality_on(day) for d in self.order}
         count, overdue, exploited, risk = 0, 0, 0, 0
-        advisories, accepted = self.advisories, self.accepted_until
+        accepting, accepted = self.accepting, self.accepted_until
+        seen: dict[str, tuple] = {}                 # advisory -> (severity, days to fix, flagged)
         for deployment_id, advisory_id, opened in pairs:
-            advisory = advisories[advisory_id]
-            severity = advisory.severity_on(day)
-            flagged = advisory.flagged(day, cut)
+            known = seen.get(advisory_id)
+            if known is None:
+                advisory = self.advisories[advisory_id]
+                severity = advisory.severity_on(day)
+                known = seen[advisory_id] = (severity, band(severity), advisory.flagged(day, cut))
+            severity, days, flagged = known
             count += 1
             exploited += flagged
-            if accepted(deployment_id, advisory_id, day) is not None:
+            if deployment_id in accepting and accepted(deployment_id, advisory_id, day) is not None:
                 continue
-            late = day > opened + band(severity)
+            late = day > opened + days
             overdue += late
             risk += (criticality[deployment_id] * severity
                      * (EXPLOITED if flagged else 1) * (OVERDUE if late else 1))
-        return {"day": day, "open_exposures": count, "overdue": overdue,
-                "exploited_open": exploited, "risk": risk}
+        found = {"day": day, "open_exposures": count, "overdue": overdue,
+                 "exploited_open": exploited, "risk": risk}
+        if not self.present(day, cut):
+            self._summaries[day, cut] = dict(found)
+            if len(self._summaries) > CACHED_SUMMARIES:
+                self._summaries.popitem(last=False)
+        return found
 
 
 def bound(kind: str, text) -> tuple | None:
