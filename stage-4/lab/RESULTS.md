@@ -107,7 +107,7 @@ varied about 2.5 times between quiet phases; every run is listed.
 |---|---|---|---|
 | `/4` spread, with its state (61.0 MiB) | 4.73, 5.05, 5.18 | 11.53, 10.53, 13.88 | import 10, restart 60 |
 | `/4` skewed, with its state (69.3 MiB) | 6.52, 6.15, 6.15 | 21.02, 22.59, 21.24 | import 10, restart 60 |
-| `/3` spread, from the repository's `stage-3/` (56.6 MiB), fully verified | 11.26, 28.80 | 9.56, 12.71 | import 10 (open, below) |
+| `/3` spread, from the repository's `stage-3/` (56.6 MiB), fully verified | 11.26, 28.80, 36.25, 19.11, 11.67 | 9.56, 12.71, 8.76, 7.62, 3.13 | import 10 (open, below) |
 
 What got there, measured step by step on the skewed shape (import, fresh container, same
 host phase where compared):
@@ -129,6 +129,28 @@ host phase where compared):
   records are kept as their log texts (JSON strings, read by the C decoder in one pass, not
   one by one); the keys table is restored in record order and each key answered from its
   record only when repeated; scans are written as what changed from the scan before.
+
+## Load at full size (U8), commit 5e26d15
+
+`lab/load.py --revisions` over HTTP against the image (`--cpus 2 --memory 3g`): 180 days of
+history built through the API with stage 4's traffic, then reads, bursts of 50 at once,
+export, import (the export sent back as it came), a `docker restart --signal KILL` and the
+reads compared. Limit 1 s per request; the 0.5 s is this plan's aim.
+
+| measurement | spread | skewed |
+|---|---|---|
+| 180 daily plans (18 or 6 slots), slowest / median | 0.516 / 0.339 s | 0.943 / 0.418 s |
+| past and `known` reads (pages of 500 and 1, summaries), slowest | under 0.3 s | under 0.3 s |
+| 50 reads of what was known (15 days and cuts), slowest | under 0.5 s | 1.202 s |
+| 50 mixed reads and writes, slowest | under 0.5 s | 0.741 s |
+| 50 late scans of one deployment, 50 acceptances | all applied, under 0.5 s | all applied |
+| 50 plans for 50 days, slowest | 3.926 s | 1.839 s |
+| export / import | 4.37 s / 5.77 s | 2.13 s / 6.66 s |
+| memory at full size | 475 MiB | 572 MiB |
+| restart to `/health`; reads after it | 6.1 s; equal | 10.3 s; equal |
+
+The skewed daily plans were 0.49-1.89 s until rule 4's single sweep learned to skip the
+moves a kept package's range rules out (the same moves taken, fewer refused ones tried).
 
 ## Import paths and what they trust
 
@@ -161,4 +183,9 @@ host phase where compared):
 - Restart is a trusted replay of the log: 10-23 s at full volume, under the 60 s limit, above
   the 20 s aimed at.
 - Plans: stage 3's limits carry over (single moves of rule 4 swept to the end; at 1000
-  slots on very wide fleets a plan can take over 1 s; `stage-3/lab/RESULTS.md`).
+  slots on very wide fleets a plan can take over 1 s; `stage-3/lab/RESULTS.md`). 50 plans
+  for 50 different days at once take 1.8-3.9 s (the residue of every stage: plans run one at
+  a time under the lock).
+- 50 reads at once of 15 different past days as known on different days, on the skewed
+  shape: the slowest 1.2 s. Each such read works out its day once (then kept); a burst of
+  many different days waits for them one by one. Single reads of the past stay under 0.3 s.
