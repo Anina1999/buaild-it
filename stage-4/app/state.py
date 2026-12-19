@@ -800,13 +800,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         key = (day, cut)
         found = self._days.get(key)
         if found is None:
-            candidates = self._spans_of.get(day)
-            if candidates is None:
-                candidates = self._spans_of[day] = [span for span in self.spans
-                                                    if span[0] <= day < span[1]]
-                if len(self._spans_of) > CACHED_DAYS // 2:
-                    self._spans_of.popitem(last=False)
-            found = sorted((d, a, opened) for opened, _, d, a, born, dead in candidates
+            found = sorted((d, a, opened) for opened, _, d, a, born, dead in self.candidates(day)
                            if born < cut <= dead)
             self._days[key] = found
             self._rows[key] = {}
@@ -815,6 +809,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 self._rows.pop(gone, None)
         else:
             self._days.move_to_end(key)
+        return found
+
+    def candidates(self, day: int) -> list[list]:
+        """The spans open at the end of a past `day` in some account (living or dead), kept
+        for a few days until a late scan adds spans."""
+        found = self._spans_of.get(day)
+        if found is None:
+            found = self._spans_of[day] = [span for span in self.spans if span[0] <= day < span[1]]
+            if len(self._spans_of) > CACHED_DAYS // 2:
+                self._spans_of.popitem(last=False)
         return found
 
     def past_page(self, deployment_ids: list[str], limit: int,  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -866,7 +870,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if kept is not None:
                 self._summaries.move_to_end((day, cut))
                 return dict(kept)
-            pairs = self.open_at(day, cut)
+            pairs = ((d, a, opened) for opened, _, d, a, born, dead in self.candidates(day)
+                     if born < cut <= dead)                  # no order needed to count them
             criticality = {d: self.deployments[d].criticality_on(day) for d in self.order}
         count, overdue, exploited, risk = 0, 0, 0, 0
         accepting, accepted = self.accepting, self.accepted_until
