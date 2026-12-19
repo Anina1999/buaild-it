@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import bisect
 
+BITS = [tuple(bit for bit in range(8) if byte >> bit & 1) for byte in range(256)]   # a byte's set bits
+
 
 class Package:  # pylint: disable=too-many-instance-attributes
     """One package: its releases, its yanks and its advisories."""
@@ -54,17 +56,39 @@ class Package:  # pylint: disable=too-many-instance-attributes
         """Record an advisory; returns its bit."""
         self.advisories.append(advisory_id)
         self.ranges.append(ranges)
-        self._points = None
-        self._live_masks = self._suffix = self._distinct = None
-        self._holding = {}
-        return 1 << (len(self.advisories) - 1)
+        bit = 1 << (len(self.advisories) - 1)
+        self._paint(bit, ranges)
+        return bit
 
     def change_ranges(self, bit: int, ranges: list[tuple]) -> None:
         """An advisory's ranges from now on (stage 4: an amendment; none, a withdrawal)."""
         self.ranges[bit.bit_length() - 1] = ranges
-        self._points = None
+        if self._points is not None:
+            self._masks = [mask & ~bit for mask in self._masks]
+        self._paint(bit, ranges)
+
+    def _paint(self, bit: int, ranges: list[tuple]) -> None:
+        """Set `bit` in the cells `ranges` cover, cutting cells at their bounds; the cells
+        are built whole only when first asked for. What follows from them is dropped."""
         self._live_masks = self._suffix = self._distinct = None
         self._holding = {}
+        if self._points is None:
+            return
+        masks = self._masks
+        for low, high in ranges:
+            start = 0 if low is None else self._cut(low)          # low first: cutting at
+            end = len(masks) if high is None else self._cut(high)  # high moves nothing before it
+            for index in range(start, end):
+                masks[index] |= bit
+
+    def _cut(self, point: tuple) -> int:
+        """The index of the cell that starts at `point`, made by cutting the cell that holds
+        it in two (both keep its mask)."""
+        index = bisect.bisect_left(self._points, point)
+        if index == len(self._points) or self._points[index] != point:
+            self._points.insert(index, point)
+            self._masks.insert(index + 1, self._masks[index])
+        return index + 1
 
     # ---- cells ---------------------------------------------------------------------------
 
@@ -107,12 +131,13 @@ class Package:  # pylint: disable=too-many-instance-attributes
         return found
 
     def ids(self, mask: int) -> list[str]:
-        """The advisory ids of the bits of `mask`."""
+        """The advisory ids of the bits of `mask`, lowest bit first, a byte at a time."""
         found = []
-        while mask:
-            low = mask & -mask
-            found.append(self.advisories[low.bit_length() - 1])
-            mask ^= low
+        advisories = self.advisories
+        for offset, byte in enumerate(mask.to_bytes((mask.bit_length() + 7) // 8, "little")):
+            if byte:
+                base = offset * 8
+                found.extend(advisories[base + bit] for bit in BITS[byte])
         return found
 
     # ---- live releases newer than a version ----------------------------------------------

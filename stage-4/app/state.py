@@ -250,6 +250,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.packages: dict[tuple[str, str], Package] = {}   # (ecosystem, name) -> package
         self.advisories: dict[str, Advisory] = {}
         self.runs: dict[tuple[str, str], set[str]] = {}       # package -> deployments running it
+        # package -> (days, (day, n, 1, advisory)) of its advisories' publications,
+        # amendments and withdrawals, in moment order (stage 4)
+        self.events: dict[tuple[str, str], tuple[list, list]] = {}
         self.plans: dict[int, dict] = {}
         # (caller kind, key) -> (path, canonical body, status, response): spec §12
         self.keys: dict[tuple[str, str], tuple[str, str, int, str]] = {}
@@ -378,6 +381,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         ranges = [(bound(kind, r["introduced"]), bound(kind, r["fixed"])) for r in body["ranges"]]
         bit = package.add_advisory(body["advisory_id"], ranges)
         advisory = self.advisories[body["advisory_id"]] = Advisory(body, bit, self.n, ranges)
+        self.happened(advisory, body["day"])
         self.recover(advisory, body["day"])
         return {"advisory": advisory.record()}
 
@@ -395,6 +399,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             advisory.severity = body["severity"]
         advisory.amended_day = body["day"]
         advisory.revisions.append((body["day"], self.n, ranges, advisory.severity))
+        self.happened(advisory, body["day"])
         advisory.revision_days.append(body["day"])
         if "ranges" in body:
             self.packages[advisory.key].change_ranges(advisory.bit, ranges)
@@ -405,9 +410,17 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """`POST /advisories/{id}/withdrawal` (stage 4): from now on it exposes nothing."""
         advisory = self.unwithdrawn(advisory_id)
         advisory.withdrawn = (body["day"], self.n)
+        self.happened(advisory, body["day"])
         self.packages[advisory.key].change_ranges(advisory.bit, [])
         self.recover(advisory, body["day"])
         return {"advisory": advisory.record()}
+
+    def happened(self, advisory: Advisory, day: int) -> None:
+        """Note a publication, amendment or withdrawal of `advisory` at the latest moment,
+        dated `day`, among its package's advisory events (in moment order)."""
+        days, found = self.events.setdefault(advisory.key, ([], []))
+        days.append(day)
+        found.append((day, self.n, 1, advisory))
 
     def unwithdrawn(self, advisory_id: str) -> Advisory:
         """The advisory, or `409 withdrawn` (stage 4)."""
@@ -419,14 +432,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def recover(self, advisory: Advisory, day: int) -> None:
         """Open and close the advisory's exposures on every deployment that runs its package,
         by its current ranges, at the latest moment, dated `day`."""
-        package = self.packages[advisory.key]
+        ranges = [] if advisory.withdrawn is not None else advisory.revisions[-1][2]
         covered: dict[tuple, bool] = {}                     # version key -> inside it now
         for deployment_id in sorted(self.runs.get(advisory.key, ())):
             deployment = self.deployments[deployment_id]
             version = deployment.running[advisory.key][1]
             covers = covered.get(version)
             if covers is None:
-                covers = covered[version] = bool(package.mask(version) & advisory.bit)
+                covers = covered[version] = any(inside(version, low, high) for low, high in ranges)
             held = advisory.advisory_id in deployment.exposures
             if covers and not held:
                 self.open(deployment, advisory.advisory_id, day)
@@ -523,20 +536,38 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         made: list[list] = list(held.values())
         events: list[tuple] = [(day, m, 0, snapshot) for day, m, snapshot in scans[index:]]
         packages = set(running).union(*(snapshot.running for _, _, snapshot in scans[index:]))
+        window: dict[tuple, list] = {}           # package -> advisories changed after `late`
         for key in packages:
-            for advisory_id in self.packages[key].advisories:
-                advisory = self.advisories[advisory_id]
-                events += [(day, m, 1, advisory) for day, m, *_ in advisory.revisions if day > late]
-                if advisory.withdrawn is not None and advisory.withdrawn[0] > late:
-                    events.append((*advisory.withdrawn, 1, advisory))
+            days, found = self.events.get(key, ((), ()))
+            tail = found[bisect.bisect_right(days, late):]
+            events += tail
+            if tail:
+                window[key] = sorted({event[3].advisory_id for event in tail})
         events.sort(key=lambda e: e[:2])
+        # An advisory with no change after `late` has, at every moment from it on, the
+        # ranges it has now: the package's cells say what it covers.
+        changed = {a for found in window.values() for a in found}
+        holds: dict[tuple, set] = {}               # package -> advisories held now
+        for advisory_id in held:
+            holds.setdefault(self.advisories[advisory_id].key, set()).add(advisory_id)
         for day, m, what, thing in events:
             if what == 0:
                 check = set()
                 for key in thing.running.keys() | running.keys():
                     old, new = running.get(key), thing.running.get(key)
-                    if old is None or new is None or old[1] != new[1]:
-                        check.update(self.packages[key].advisories)
+                    if old is not None and new is not None and old[1] == new[1]:
+                        continue
+                    have = holds.get(key, set())
+                    want = set() if new is None else \
+                        {a for a in self.packages[key].holding(new[1]) if a not in changed}
+                    for advisory_id in sorted(have - want - changed):
+                        held.pop(advisory_id)[1] = day
+                        have.discard(advisory_id)
+                    for advisory_id in sorted(want - have):
+                        span = held[advisory_id] = [day, LATER, advisory_id]
+                        made.append(span)
+                        holds.setdefault(key, set()).add(advisory_id)
+                    check.update(window.get(key, ()))
                 running = thing.running
                 check = [self.advisories[a] for a in sorted(check)]
             else:
@@ -550,9 +581,11 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 if covers and span is None:
                     span = held[advisory.advisory_id] = [day, LATER, advisory.advisory_id]
                     made.append(span)
+                    holds.setdefault(advisory.key, set()).add(advisory.advisory_id)
                 elif span is not None and not covers:
                     span[1] = day
                     del held[advisory.advisory_id]
+                    holds[advisory.key].discard(advisory.advisory_id)
         found = Counter((a, opened, closed) for opened, closed, a in made if opened != closed)
         deployment_id = deployment.deployment_id
         kept: dict[tuple, list] = {}

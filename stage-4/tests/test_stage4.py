@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from app import planner
+from app.catalog import Package
 from app.service import App
 from tests.helpers import FEED, OPS, SCANNER, Client, ServiceCase, fleet
 from tests.reference import Reference
@@ -369,6 +370,44 @@ class Timeline(unittest.TestCase):
                     break
                 after = f"{one[-1]['deployment_id']}/{one[-1]['advisory_id']}"
             self.assertEqual(one, ref.exposures(max(0, top - 3)), (seed, "paged"))
+
+
+class Cells(unittest.TestCase):
+    """A package's cells changed in place by advisories added, amended and withdrawn say
+    the same as cells built whole from the final ranges."""
+
+    def test_changed_in_place_as_built_whole(self):
+        for seed in range(200):
+            rng = random.Random(seed)
+            points = [(i,) for i in range(12)]
+            package, ranges = Package("plain", "p"), []
+            for _ in range(rng.randint(1, 25)):
+                if ranges and rng.random() < 0.4:
+                    bit = 1 << rng.randrange(len(ranges))
+                    new = [] if rng.random() < 0.2 else spans(rng, points)
+                    package.change_ranges(bit, new)
+                    ranges[bit.bit_length() - 1] = new
+                else:
+                    new = spans(rng, points)
+                    package.add_advisory(f"A{len(ranges)}", new)
+                    ranges.append(new)
+                if rng.random() < 0.5:
+                    package.mask(rng.choice(points))         # the cells exist from here on
+            whole = Package("plain", "p")
+            for index, found in enumerate(ranges):
+                whole.add_advisory(f"A{index}", found)
+            for point in [(-1,), *points, (99,), (3, 5)]:
+                self.assertEqual(package.mask(point), whole.mask(point), (seed, point))
+
+
+def spans(rng, points) -> list[tuple]:
+    """1-3 random ranges over `points`, open at either end sometimes."""
+    found = []
+    for _ in range(rng.randint(1, 3)):
+        low, high = sorted(rng.sample(range(len(points) + 1), 2))
+        found.append((None if low == 0 and rng.random() < 0.5 else points[low],
+                      None if high == len(points) else points[high]))
+    return found
 
 
 class Plans(unittest.TestCase):
