@@ -183,8 +183,9 @@ class Advisory:  # pylint: disable=too-many-instance-attributes
         self.amended_day: int | None = None
         self.withdrawn: tuple[int, int] | None = None   # (day, n) of the withdrawal
         self.bit = bit
-        # (day, n, range keys, severity): the publication, then each amendment
-        self.revisions: list[tuple] = [(body["day"], n, ranges, body["severity"])]
+        # (day, n, range keys, severity, ranges as written): the publication, then each
+        # amendment
+        self.revisions: list[tuple] = [(body["day"], n, ranges, body["severity"], self.ranges)]
         self.revision_days = [body["day"]]
 
     @property
@@ -398,7 +399,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if "severity" in body:
             advisory.severity = body["severity"]
         advisory.amended_day = body["day"]
-        advisory.revisions.append((body["day"], self.n, ranges, advisory.severity))
+        advisory.revisions.append((body["day"], self.n, ranges, advisory.severity, advisory.ranges))
         self.happened(advisory, body["day"])
         advisory.revision_days.append(body["day"])
         if "ranges" in body:

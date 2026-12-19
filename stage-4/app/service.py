@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import parse_qs, unquote
 
-from . import planner, validate
+from . import planner, snapshot, validate
 from .state import LATE, Refusal, State
 from .store import Log
 from .validate import Invalid
@@ -266,19 +266,21 @@ class App:
                 base = canon(validate.reset_body(validate.parse_json(body)))
                 state, records = self.replay(base, [], 0), []
             else:
-                document, texts = read_document(body)
-                base, records, floor, parsed = self.imported(document, texts)
-                # its own format is trusted on its digest; an earlier stage's is replayed
-                # and every answer compared
-                state = self.replay(base, records, floor, parsed, trusted=floor is not None)
+                document, texts, written = read_document(body)
+                base, records, floor, parsed, data = self.imported(document, texts, written)
+                if data is not None:          # its own format with the state the records made
+                    state = restored(base, records, floor, parsed, data)
+                else:
+                    # its own format is trusted on its digest; an earlier stage's is
+                    # replayed and every answer compared
+                    state = self.replay(base, records, floor, parsed, trusted=floor is not None)
         except Exception as problem:  # pylint: disable=broad-exception-caught  # spec §13: anything else is 422
             return error(422, "validation_failed", f"{type(problem).__name__}: {problem}"[:300])
         kept = ([base] if base is not None else []) + \
             ([canon({"floor": state.floor})] if state.floor else []) + records
         self.log.replace([r.encode() for r in kept])
         self.state, self.base, self.records, self.floor = state, base, records, state.floor
-        gc.collect()          # the state replaced is garbage; the new one lives on
-        gc.freeze()
+        gc.freeze()           # the state replaced is freed as it goes; the new one lives on
         return 204, ""
 
     def export(self) -> str:
@@ -286,20 +288,23 @@ class App:
         the log's record, written as the JSON object it is (stage 3 wrote it as a JSON
         string), so an import reads it once and can check the digest and write the log
         without spelling it again."""
+        made = canon(snapshot.dump(self.state))
         return (f'{{"format":"{FORMAT}","base":{self.base or "null"},"floor":{self.floor},'
-                f'"records":[{",".join(self.records)}],'
-                f'"digest":"{digest(self.base, self.records, self.floor)}"}}')
+                f'"records":[{",".join(self.records)}],"state":{made},'
+                f'"digest":"{digest(self.base, self.records, self.floor, made)}"}}')
 
     @staticmethod
-    def imported(document, texts: list[str] | None = None
-                 ) -> tuple[str | None, list[str], int | None, list | None]:
+    def imported(document, texts: list[str] | None = None, written: str | None = None
+                 ) -> tuple[str | None, list[str], int | None, list | None, dict | None]:
         """The base, records, floor and parsed records of an exported document: for this
         service's format its floor and no parsed records (it replays on trust); for an
         earlier stage's no floor (it takes the highest day it accepted) and the records to
         replay and compare. `Invalid` for anything else."""
-        validate.obj(document, ("format", "base", "records", "digest"), ("floor",),
+        validate.obj(document, ("format", "base", "records", "digest"), ("floor", "state"),
                      what="document")
         given = document["format"]
+        if "state" in document and (given != FORMAT or not isinstance(document["state"], dict)):
+            raise Invalid("only this service's own document carries its state")
         if (given != FORMAT and given not in EARLIER) or not isinstance(document["records"], list):
             raise Invalid("not a document this service exported")
         floor = None
@@ -308,12 +313,17 @@ class App:
         elif "floor" in document:
             raise Invalid("a stage-1 or stage-2 document has no floor")
         base = None if document["base"] is None else canon(document["base"])
+        made, checked = None, False
         if given == FORMAT:
             if not all(isinstance(r, dict) for r in document["records"]):
                 raise Invalid("a record is not a record")
-            records = texts if texts is not None and len(texts) == len(document["records"]) \
-                and document["digest"] == digest(base, texts, floor) \
-                else [canon(r) for r in document["records"]]          # written another way
+            made = None if "state" not in document else written
+            records = texts
+            checked = texts is not None and len(texts) == len(document["records"]) and \
+                document["digest"] == digest(base, texts, floor, made)
+            if not checked:
+                records = [canon(r) for r in document["records"]]          # written another way
+                made = None if "state" not in document else canon(document["state"])
         elif floor is None:
             records = [canon(r) for r in document["records"]]
         elif all(isinstance(r, str) for r in document["records"]):
@@ -322,25 +332,27 @@ class App:
             raise Invalid("a record is not a record's text")
         if base is None and records:
             raise Invalid("records without a reset")
-        if document["digest"] != digest(base, records, floor):
+        if not checked and document["digest"] != digest(base, records, floor, made):
             raise Invalid("the document's digest does not match")
         if given == FORMAT:
-            return base, records, floor, document["records"]
+            return base, records, floor, document["records"], document.get("state")
         parsed = document["records"] if given != OWN_TEXT else \
             [validate.parse_json(r.encode()) for r in records]
-        return base, records, None, parsed
+        return base, records, None, parsed, None
 
 
-def read_document(body: bytes) -> tuple[object, list[str] | None]:
-    """A document's JSON value and, when it is an object holding a list `records` at its
-    top level, the text of each of those records as written (else None)."""
+def read_document(body: bytes) -> tuple[object, list[str] | None, str | None]:
+    """A document's JSON value; when it is an object holding a list `records` at its top
+    level, the text of each of those records as written (else None); and the text of its
+    `state` as written (else None)."""
     text = body.decode("utf-8")
     decoder = json.JSONDecoder()
     found: dict = {}
     texts: list[str] | None = None
+    written: str | None = None
     end, at = len(text), skip(text, 0)
     if at >= end or text[at] != "{":
-        return json.loads(text), None
+        return json.loads(text), None, None
     at = skip(text, at + 1)
     while at < end and text[at] != "}":
         name, at = decoder.raw_decode(text, at)
@@ -361,7 +373,10 @@ def read_document(body: bytes) -> tuple[object, list[str] | None]:
                     raise Invalid("not a document this service exported")
             found[name], at = values, at + 1
         else:
-            found[name], at = decoder.raw_decode(text, at)
+            found[name], after = decoder.raw_decode(text, at)
+            if name == "state":
+                written = text[at:after]
+            at = after
         at = skip(text, at)
         if text[at] == ",":
             at = skip(text, at + 1)
@@ -369,7 +384,31 @@ def read_document(body: bytes) -> tuple[object, list[str] | None]:
             raise Invalid("not a document this service exported")
     if skip(text, at + 1) != end:
         raise Invalid("not a document this service exported")
-    return found, texts
+    return found, texts, written
+
+
+RECORD = {"caller", "key", "path", "body", "status", "response"}
+
+
+def restored(base: str | None, records: list[str], floor: int, parsed: list, data: dict) -> State:
+    """The state a document of this service's own format carries, its keys table taken
+    from its records; `Invalid` when it is not the state those records made: as many
+    requests, the same highest accepted day and floor."""
+    state = snapshot.restore(validate.reset_body(json.loads(base)) if base is not None else None, data)
+    top = 0
+    for record in parsed:
+        if type(record) is not dict or record.keys() != RECORD:  # pylint: disable=unidiomatic-typecheck
+            raise Invalid("a record is malformed")
+        who, key, path = record["caller"], record["key"], record["path"]
+        if not all(isinstance(v, str) for v in (who, key, path, record["response"])) \
+                or not isinstance(record["body"], dict) or (who, key) in state.keys:
+            raise Invalid("a record is malformed")
+        state.keys[(who, key)] = (path, record["body"], record["status"], record["response"])
+        if record["status"] < 300:
+            top = max(top, record["body"]["day"])
+    if state.n != len(records) or state.day != top or state.floor != floor:
+        raise Invalid("the state is not the one the records made")
+    return state
 
 
 def skip(text: str, at: int) -> int:
@@ -568,12 +607,17 @@ def redo(state: State, record, trusted: bool = False) -> None:
     state.keys[(who, key)] = (*stored[:3], response)
 
 
-def digest(base: str | None, records: list[str], floor: int | None = None) -> str:
-    """A checksum over a document's base, records and, from stage 3 on, floor."""
+def digest(base: str | None, records: list[str], floor: int | None = None,
+           made: str | None = None) -> str:
+    """A checksum over a document's base, records and, from stage 3 on, floor; and the
+    state's text when it carries one (stage 4)."""
     hashed = hashlib.sha256((base or "null").encode())
     for record in records:
         hashed.update(b"\n")
         hashed.update(record.encode())
     if floor is not None:
         hashed.update(f"\nfloor {floor}".encode())
+    if made is not None:
+        hashed.update(b"\nstate ")
+        hashed.update(made.encode())
     return hashed.hexdigest()

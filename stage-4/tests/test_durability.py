@@ -211,9 +211,20 @@ class Transfer(ServiceCase):
                      "validation_failed")
         self.assertEqual(c.send("GET", "/_test/export").text, before)
         recomputed = dict(stale, digest=digest(canon(own["base"]), [canon(r) for r in records],
-                                               own["floor"]))
+                                               own["floor"], canon(own["state"])))
         self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(recomputed).encode()).status, 204)
         self.assertIn(records[at], json.loads(c.send("GET", "/_test/export").text)["records"])
+        # without its state, under a digest over the rest, it is replayed on trust: the same
+        stateless = {k: v for k, v in own.items() if k != "state"}
+        stateless["digest"] = digest(canon(own["base"]), [canon(r) for r in own["records"]], own["floor"])
+        self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(stateless).encode()).status, 204)
+        # a state that is not the one its records made is refused, even under a new digest
+        other = json.loads(json.dumps(own["state"]))
+        other["n"] += 1
+        forged = dict(own, state=other, digest=digest(canon(own["base"]), [canon(r) for r in own["records"]],
+                                                      own["floor"], canon(other)))
+        self.refused(c.send("POST", "/_test/import", raw=json.dumps(forged).encode()), 422,
+                     "validation_failed")
 
     def test_a_recomputed_digest_does_not_pass_a_changed_record_of_an_earlier_stage(self):
         """An earlier stage's document is replayed and every answer compared, so a changed

@@ -5,12 +5,14 @@ Standard library only; meant to run in the service's image:
         python lab/limits.py build --shape spread --revisions --save /out/s4-spread.json
     ... python lab/limits.py build --shape spread --service /repo/stage-3 --save /out/s3-spread.json
     ... python lab/limits.py time /out/s4-spread.json [--repeats 3] [--profile]
+    ... python lab/limits.py resave /out/old.json --save /out/new.json
 
 `build` plays `load.build` (180 days at full volume) against the service of `--service` (this
 one by default; the repository's `stage-3/` for a stage-3 document) and saves its export.
 `time` imports a saved export into a fresh service `--repeats` times and restarts the last
 one as many times (a new service over the same data directory), printing each time and the
-format; `--profile` prints where one import's time goes.
+format; `--profile` prints where one import's time goes. `resave` imports a saved export
+and saves this service's export of it (the same history in the current format).
 """
 from __future__ import annotations
 
@@ -116,9 +118,25 @@ def timed(args) -> None:
     shutil.rmtree(folder)
 
 
+def resave(args) -> None:
+    """Import a saved export and save the export of the result."""
+    app_class = service(args.service)
+    folder = tempfile.mkdtemp(prefix="exposure-limits-")
+    app = app_class(folder)
+    status, text, _ = app.handle("POST", "/_test/import", lambda name: [],
+                                 pathlib.Path(args.document).read_bytes())
+    assert status == 204, text
+    status, text, _ = app.handle("GET", "/_test/export", lambda name: [], b"")
+    assert status == 200, status
+    pathlib.Path(args.save).write_text(text, encoding="utf-8")
+    print(f"resaved {args.document} as {args.save}: {len(text) / 2 ** 20:.1f} MiB", flush=True)
+    app.log.close()
+    shutil.rmtree(folder)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", maxsplit=1)[0])
-    parser.add_argument("action", choices=("build", "time"))
+    parser.add_argument("action", choices=("build", "time", "resave"))
     parser.add_argument("document", nargs="?")
     parser.add_argument("--service", default=str(HERE.parent))
     parser.add_argument("--shape", choices=("spread", "skewed", "wide"), default="spread")
@@ -131,6 +149,8 @@ def main() -> None:
     gc.set_threshold(50_000, 20, 100)                   # as `python -m app`
     if args.action == "build":
         build(args)
+    elif args.action == "resave":
+        resave(args)
     else:
         timed(args)
 

@@ -333,8 +333,14 @@ class Timeline(unittest.TestCase):
             other = tempfile.TemporaryDirectory()
             moved = App(other.name)
             try:
-                self.assertEqual(Client(moved).send("POST", "/_test/import", raw=document.encode()).status, 204)
-                self.compare(Client(moved), ref, seed, everything=False)
+                taken = Client(moved)
+                self.assertEqual(taken.send("POST", "/_test/import", raw=document.encode()).status, 204)
+                self.compare(taken, ref, seed, everything=False)
+                # the state restored is the state replayed: the same document, the same plan
+                self.assertEqual(taken.send("GET", "/_test/export").text, document)
+                plan = {"day": ref.highest() + 1, "slots": 4}
+                self.assertEqual(taken.post("/plans", OPS, plan, key="same").text,
+                                 c.post("/plans", OPS, plan, key="same").text, seed)
             finally:
                 moved.log.close()
                 other.cleanup()
