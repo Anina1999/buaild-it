@@ -11,7 +11,10 @@ container's memory. Prints one line per measurement and exits 1 if a limit is mi
 
 `spread` spreads releases and advisories over the packages; `skewed` puts nearly all of
 them on one `heron` package that every deployment runs and every other heron package
-requires, so its slot groups and its sets are large. Releases carry requirements (some all
+requires, so its slot groups and its sets are large; `wide` is `spread` with every
+deployment's window open every day, every advisory open from the first release to one of
+the last ten and every deployment running one of the first twenty, so nearly every one of
+the 9,000 deployment-package pairs is a group with an exposure to close (`lab/rule4.py`). Releases carry requirements (some all
 10), and the history is played day by day: advisories, scans, a yank and a freeze every few
 days, and a plan every day, each timed; then reads of the past are measured.
 """
@@ -128,12 +131,15 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
                     "criticality": rng.randint(1, 5),
                     "windows": sorted(rng.sample(range(7), rng.choice((1, 2, 7))))}
                    for i in range(300)]
+    if shape == "wide":
+        for row in deployments:
+            row["windows"] = list(range(7))      # every deployment may move every day
     status, _, took = api.call("POST", "/_test/reset", body={
         "teams": teams, "deployments": deployments, "feed_token": FEED,
         "scanner_token": SCANNER, "ops_token": OPS}, timeout_ok=10)
     assert status == 204, status
     packages = [(ECOSYSTEMS[(i + 2) % 4], f"pkg{i:03}") for i in range(100)]    # pkg000 in heron
-    if shape == "spread":
+    if shape in ("spread", "wide"):
         releases = {p: [version(i, p[0]) for i in range(30)] for p in packages}
     else:
         releases = {p: [version(0, p[0])] for p in packages[1:]}
@@ -159,16 +165,19 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
     for i in range(600):
         e, p = hot if shape == "skewed" else packages[i % 100]
         ranges = []
-        for _ in range(rng.randint(1, 10) if shape == "spread" else 10):
+        if shape == "wide":
+            ranges.append({"introduced": None, "fixed": version(rng.randint(20, 29), e)})
+        for _ in range(0 if shape == "wide" else rng.randint(1, 10) if shape == "spread" else 10):
             low, high = sorted(rng.sample(range(len(releases[e, p]) + 1), 2))
             ranges.append({"introduced": version(low, e), "fixed": version(high, e)})
         advisories.setdefault(i * 180 // 600, []).append(
             {"advisory_id": f"ADV-{i:04}", "ecosystem": e, "package": p, "ranges": ranges,
              "severity": rng.randint(0, 100), "likelihood": rng.randint(0, 1000)})
+    older = {p: v[:20] if shape == "wide" else v for p, v in releases.items()}   # what is run
     running = {}
     for d in deployments:
         chosen = [hot] + rng.sample(packages[1:], 29) if shape == "skewed" else rng.sample(packages, 30)
-        running[d["deployment_id"]] = {p: rng.choice(releases[p]) for p in chosen}
+        running[d["deployment_id"]] = {p: rng.choice(older[p]) for p in chosen}
 
     def scan(deployment_id: str, scan_day: int) -> None:
         packages_run = [{"ecosystem": e, "package": p,
@@ -185,7 +194,7 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         for d in sorted(moved):
             if day:
                 key = rng.choice(sorted(running[d]))
-                running[d][key] = rng.choice(releases[key])
+                running[d][key] = rng.choice(older[key])
             scan(d, day)
         if day and day % 6 == 0:
             e, p = rng.choice(sorted(releases))
@@ -346,7 +355,7 @@ def restart(api: Http, container: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", required=True)
-    parser.add_argument("--shape", choices=("spread", "skewed"), default="spread")
+    parser.add_argument("--shape", choices=("spread", "skewed", "wide"), default="spread")
     parser.add_argument("--container")
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args()

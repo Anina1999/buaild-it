@@ -282,6 +282,16 @@ class Oracle(unittest.TestCase):
                 everything = list(oracle_sets(kind, releases, yanked, running, fixed_names))
                 for moves in everything[:50]:
                     self.assertIsNone(bundles.broken(state, deployment, as_moves(moves)), (seed, moves))
+                for fixed in [{}, *everything[:20]]:          # one move added to an allowed set
+                    for name in running:
+                        if name in fixed:
+                            continue
+                        for v in [v for (n, v) in releases if n == name]:
+                            single = as_moves({name: v})
+                            whole = bundles.broken(state, deployment, {**as_moves(fixed), **single})
+                            alone = bundles.broken_by(state, deployment, as_moves(fixed), (kind, name),
+                                                      single[kind, name])
+                            self.assertEqual(alone is None, whole is None, (seed, fixed, name, v))
                 for name in running:
                     for v in [v for (n, v) in releases if n == name]:
                         if key(kind, v) <= key(kind, running[name]) or (name, v) in yanked:
@@ -356,7 +366,17 @@ class Plans(unittest.TestCase):
                 with self.subTest(seed=seed, policy=policy):
                     self.play(seed, policy)
 
-    def play(self, seed, policy):  # pylint: disable=too-many-locals
+    def test_single_moves_are_never_left_out_for_lack_of_time(self):
+        """Rule 4's single moves are swept to the end whatever the clock: with every deadline
+        already passed, an under-full plan still leaves no allowed single move that closes
+        an exposure (only searches for sets of several moves stop at a deadline)."""
+        late = planner.Regret(glimpse=0, stop=0, limit=0)
+        for seed in range(120):
+            with self.subTest(seed=seed):
+                self.play(seed, late, largest=1)
+
+    def play(self, seed, policy, largest=None):  # pylint: disable=too-many-locals
+        """`largest`: check only sets of at most that many moves for rule 4."""
         rng = random.Random(seed)
         kind, _, releases, yanked, _ = tiny_world(rng)
         folder = tempfile.TemporaryDirectory()
@@ -410,7 +430,7 @@ class Plans(unittest.TestCase):
                     if name not in running or name in moves[d] or key(kind, running[name]) >= key(kind, fixed):
                         continue
                     for extra in oracle_sets(kind, releases, yanked, running, moves[d]):
-                        if name not in extra or key(kind, extra[name]) < key(kind, fixed):
+                        if name not in extra or key(kind, extra[name]) < key(kind, fixed)                                 or (largest is not None and len(extra) > largest):
                             continue
                         cost = sum(1 for n in extra if kind == "plain") + len(
                             {(n, key(kind, v)) for n, v in extra.items()} - shared) * (kind != "plain")

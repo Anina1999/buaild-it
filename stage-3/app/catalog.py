@@ -32,6 +32,7 @@ class Package:  # pylint: disable=too-many-instance-attributes
         self._masks: list[int] = []
         self._live: list[tuple] | None = None         # (key, text) of live releases, oldest first
         self._live_keys: list[tuple] = []
+        self._live_masks: list[int] | None = None     # the mask of each live release
         self._suffix: list[int] | None = None         # AND of the masks of live[i:]
         self._distinct: list[tuple] | None = None     # (index, mask, key, text), newest first
 
@@ -41,19 +42,19 @@ class Package:  # pylint: disable=too-many-instance-attributes
         """Record a release and what it requires."""
         self.released[key] = text
         self.requires[key] = needs
-        self._live = self._suffix = self._distinct = None
+        self._live = self._live_masks = self._suffix = self._distinct = None
 
     def yank(self, key: tuple) -> None:
         """Record a yank: the release stays released, but no plan moves to it."""
         self.yanked.add(key)
-        self._live = self._suffix = self._distinct = None
+        self._live = self._live_masks = self._suffix = self._distinct = None
 
     def add_advisory(self, advisory_id: str, ranges: list[tuple]) -> int:
         """Record an advisory; returns its bit."""
         self.advisories.append(advisory_id)
         self.ranges.append(ranges)
         self._points = None
-        self._suffix = self._distinct = None
+        self._live_masks = self._suffix = self._distinct = None
         self._holding = {}
         return 1 << (len(self.advisories) - 1)
 
@@ -114,6 +115,12 @@ class Package:  # pylint: disable=too-many-instance-attributes
             self._live = sorted((k, t) for k, t in self.released.items() if k not in self.yanked)
             self._live_keys = [k for k, _ in self._live]
         return self._live
+
+    def live_masks(self) -> list[int]:
+        """The mask of each release of `live()`, in its order."""
+        if self._live_masks is None:
+            self._live_masks = [self.mask(key) for key, _ in self.live()]
+        return self._live_masks
 
     def newer_index(self, key: tuple) -> int:
         """The index in `live()` of the oldest live release newer than `key`."""

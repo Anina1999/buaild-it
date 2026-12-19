@@ -48,6 +48,31 @@ def broken(state: State, deployment: Deployment, moves: Moves) -> tuple | None:
     return None
 
 
+def broken_by(state: State, deployment: Deployment, fixed: Moves, key: tuple,
+              release: tuple) -> tuple | None:
+    """`broken(state, deployment, {**fixed, key: release})` for moves `fixed` that break
+    nothing and do not move `key`: adding one move can only break a requirement of or on
+    `key`, so only those are read. A requirement is reported exactly when `broken` reports
+    one, though not always the same one."""
+    running = deployment.running
+    version = release[0]
+    for dep, low, high in state.needs(key, version):        # what the move requires
+        there = fixed[dep][0] if dep in fixed else running[dep][1] if dep in running else None
+        if there is None or not inside(there, low, high):
+            return key, dep, low, high
+    for holder in sorted(fixed):                              # what moved packages require of it
+        for wanted, low, high in state.needs(holder, fixed[holder][0]):
+            if wanted == key and not inside(version, low, high):
+                return holder, key, low, high
+    for holder in state.holders(deployment.snapshot).get(key, ()):   # what unmoved ones do
+        if holder in fixed:
+            continue
+        for wanted, low, high in state.needs(holder, running[holder][1]):
+            if wanted == key and not inside(version, low, high):
+                return holder, key, low, high
+    return None
+
+
 def newer(state: State, deployment: Deployment, key: tuple, fixed: Moves) -> list[tuple]:
     """(version key, text) of the live releases of `key` newer than what the deployment runs,
     oldest first; none when it does not run `key` or the plan already moves it."""

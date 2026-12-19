@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import heapq
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .bundles import GaveUp, Moves, broken, complete, fewest, newer
+from .bundles import GaveUp, Moves, broken, broken_by, complete, fewest, newer
 from .catalog import Package
 from .state import EXPLOITED, OVERDUE, Deployment, State, inside
 
@@ -33,21 +33,24 @@ class Group:
     package: Package
     start: int        # index in package.live() of the oldest live release newer than the running one
     held: int         # bitmask of the advisories it is exposed to on this package
+    key: tuple[str, str] = field(init=False)      # the package's (ecosystem, name)
 
-    @property
-    def key(self) -> tuple[str, str]:
-        """The package's (ecosystem, name)."""
-        return self.package.ecosystem, self.package.name
+    def __post_init__(self):
+        self.key = (self.package.ecosystem, self.package.name)
 
 
-def groups(state: State, day: int) -> list[Group]:
-    """Every group that has a closing upgrade on `day`, in (deployment, package) order."""
+def groups(state: State, day: int, masks: dict | None = None) -> list[Group]:
+    """Every group that has a closing upgrade on `day`, in (deployment, package) order;
+    each deployment's `held_masks` that were read go into `masks`."""
     found = []
     for deployment_id in state.order:
         deployment = state.deployments[deployment_id]
         if not deployment.exposures or not deployment.windowed(day) or deployment.frozen(day):
             continue
-        for key, held in sorted(held_masks(state, deployment).items()):
+        held_now = held_masks(state, deployment)
+        if masks is not None:
+            masks[deployment_id] = held_now
+        for key, held in sorted(held_now.items()):
             package = state.packages[key]
             start = package.newer_index(deployment.running[key][1])
             if held & ~package.suffix_and(start):
@@ -175,9 +178,11 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     versions; once `budget` seconds are spent, only the newest; a search for value tries
     at most `nodes` partial sets; groups are estimated (each by its newest `glance`
     closing versions) for `glimpse` seconds and chosen by value until `stop` seconds (a
-    group not estimated by then is left to the sweep). Whether an uncovered group has a
-    set at all, when the plan has slots left, is then decided exactly, over every closing
-    release; it stops at `limit` seconds, the one case where a plan could leave a set out. The defaults are the lab's choice (lab/RESULTS.md)."""
+    group not estimated by then is left to the sweep). Then, while the plan has slots left,
+    every uncovered group with a single closing move that is allowed and fits gets one,
+    whatever the clock; whether a group has a set of several moves is decided exactly,
+    over every closing release, until `limit` seconds, the one case where a plan could
+    leave a set out. The defaults are the lab's choice (lab/RESULTS.md)."""
     slack: int = 6
     lam: float = 0.0
     cells: int = 32
@@ -186,7 +191,7 @@ class Regret:  # pylint: disable=too-many-instance-attributes
     nodes: int = 200          # partial sets a search for value may try
     glimpse: float = 0.2      # seconds after which no more groups are estimated
     stop: float = 0.3         # seconds after which choosing by value ends
-    limit: float = 0.8        # seconds after which rule 4's sweep stops (the one risk)
+    limit: float = 0.8        # seconds after which rule 4 stops searching for sets (the one risk)
 
     def __call__(self, state: State, day: int, slots: int) -> list[dict]:
         return Selection(self, state, day, slots).run()
@@ -205,7 +210,8 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.policy, self.state, self.day = policy, state, day
         self.plan = Plan(slots)
         self.started = time.monotonic()
-        self.found = groups(state, day)
+        self.held: dict[str, dict] = {}
+        self.found = groups(state, day, self.held)
         self.of_deployment: dict[str, list[int]] = {}
         for index, group in enumerate(self.found):
             self.of_deployment.setdefault(group.deployment.deployment_id, []).append(index)
@@ -216,14 +222,15 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.waiting: set[int] = set()              # groups with no set that fits now
         self.factors: dict[tuple, tuple] = {}
         self.fresh: dict[tuple, list] = {}
-        self.held = {d: held_masks(state, state.deployments[d]) for d in self.of_deployment}
         self.sets: dict[tuple, tuple] = {}          # a seed's set (or None), and the slots used then
         # group -> (value, moves, exact, the deployment's moves then) when last valued
         self.chosen: dict[int, tuple | None] = {}
         self.closers: dict[int, list] = {}          # group -> its closing releases and their slots
-        self.no_single: dict[int, frozenset] = {}   # group -> deployment moves it had no single for
+        self.moves_of: dict[int, list] = {}         # group -> each closing release as a move
+        self.no_single: dict[int, int] = {}         # group -> deployment moves it had no single for
         self.no_set: dict[int, tuple] = {}          # group -> (moves, used, shared) it had no set for
-        self.problems: dict[tuple, tuple] = {}      # (group, seed) -> (moves then, first broken)
+        # (group, version) -> (a requirement it breaks, its other package, in the plan then)
+        self.problems: dict[tuple, tuple] = {}
         self.gains: dict[tuple, float] = {}         # shared slot -> positive values that use it
         self.horizons: dict[str, int] = {}          # deployment -> days its sets are valued over
 
@@ -231,7 +238,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         """Fill the plan: first by value (groups ranked by an estimate, a group's exact set
         searched when it reaches the top of the heap) until the heap is empty or `stop`;
         then, while slots remain, rule 4's sweep adds any set that closes an uncovered
-        group, until none does or `limit`."""
+        group: every single move, whatever the clock, and sets until `limit`."""
         for index in range(len(self.found)):
             if time.monotonic() - self.started > self.policy.glimpse:
                 self.waiting.update(range(index, len(self.found)))    # left to the sweep
@@ -243,51 +250,63 @@ class Selection:  # pylint: disable=too-many-instance-attributes
 
     def sweep(self) -> None:
         """Rule 4: while the plan has slots left, close every uncovered group that still
-        can be, whatever the value: first every single move that is allowed and fits, then
-        the exact search over every closing release, oldest first, going back to single
-        moves after each set it adds; until `limit`. A group found to have no single move,
-        or no set, is not searched again while its deployment's moves and the plan's slots
-        are as they were."""
+        can be, whatever the value: first every single move that is allowed and fits, to
+        the end whatever the clock, then the exact search for sets over every closing
+        release, oldest first, until `limit`, going back to single moves after each set it
+        adds. A group found to have no single move, or no set, is not searched again while
+        its deployment's moves and the plan's slots are as they were."""
         until = self.started + self.policy.limit
         while self.plan.used < self.plan.slots:
-            if self.singles(until):
+            if self.singles():
                 continue
             if not self.sets_until(until):
                 return
 
-    def singles(self, until: float) -> bool:
+    def singles(self) -> bool:
         """Add a single closing move for each uncovered group that has one allowed and
-        fitting, unless `until` passes; whether any was added."""
+        fitting; whether any was added."""
         added = False
         for index in sorted(self.uncovered):
             if index not in self.uncovered or self.plan.used >= self.plan.slots:
                 continue
-            if time.monotonic() > until:
-                return False
             group = self.found[index]
             fixed = self.plan.fixed(group.deployment)
             signature = self.signature(index)
             if self.no_single.get(index) == signature:
                 continue
             for move in self.closing_moves(index):
-                problem = broken(self.state, group.deployment, {**fixed, **move})
-                if problem is None:
+                if self.problem(index, move[group.key], fixed) is None:
                     self.take(index, move)
                     added = True
                     break
-                self.problems[index, *move[group.key]] = (signature, problem)
             else:
                 self.no_single[index] = signature
         return added
 
-    def mendable(self, index: int, move: Moves, fixed: Moves) -> bool:
-        """Whether the first requirement the single `move` leaves broken could be mended at
-        all: by a newer release of the required package inside its range, or by a newer
-        release of the requiring one. When neither exists, no set with this seed does
-        (`bundles.complete` would stop at that requirement)."""
+    def problem(self, index: int, release: tuple, fixed: Moves) -> tuple | None:
+        """A requirement that moving the group's package to `release` beside the plan's
+        `fixed` moves for its deployment breaks, or None (`bundles.broken_by`). One found
+        before is still broken while the other package it names has not joined the plan
+        since: the plan's moves are only ever added, so neither version it reads changed."""
         group = self.found[index]
-        known = self.problems.get((index, *move[group.key]))
-        problem = known[1] if known is not None and known[0] == self.signature(index)             else broken(self.state, group.deployment, {**fixed, **move})
+        known = self.problems.get((index, release[0]))
+        if known is not None:
+            problem, other, moved = known
+            if (other in fixed) == moved:
+                return problem
+        problem = broken_by(self.state, group.deployment, fixed, group.key, release)
+        if problem is not None:
+            other = problem[1] if problem[0] == group.key else problem[0]
+            self.problems[index, release[0]] = (problem, other, other in fixed)
+        return problem
+
+    def mendable(self, index: int, move: Moves, fixed: Moves) -> bool:
+        """Whether a requirement the single `move` leaves broken could be mended at all: by a
+        newer release of the required package inside its range, or by a newer release of
+        the requiring one. When neither exists, no set with this seed does: every set that
+        holds the seed must mend that requirement."""
+        group = self.found[index]
+        problem = self.problem(index, move[group.key], fixed)
         if problem is None:
             return True
         holder, dep, low, high = problem
@@ -326,13 +345,18 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         group = self.found[index]
         found = self.closers.get(index)
         if found is None:
+            package = group.package
             found = self.closers[index] = [
-                (move, (*group.key, move[0])) for move in group.package.live()[group.start:]
-                if group.held & ~group.package.mask(move[0])]
-        free = self.plan.used < self.plan.slots
+                (move, (*group.key, move[0])) for move, mask in
+                zip(package.live()[group.start:], package.live_masks()[group.start:])
+                if group.held & ~mask]
+        if self.plan.used < self.plan.slots:
+            every = self.moves_of.get(index)
+            if every is None:
+                every = self.moves_of[index] = [{group.key: move} for move, _ in found]
+            return every
         plain = group.key[0] == "plain"
-        return [{group.key: move} for move, slot in found
-                if free or (not plain and slot in self.plan.shared)]
+        return [{group.key: move} for move, slot in found if not plain and slot in self.plan.shared]
 
     def take(self, index: int, extra: Moves) -> set[tuple]:
         """Add the group's set to the plan; the shared slots it opened."""
@@ -350,10 +374,10 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         """Whether choosing by value is over (`stop`)."""
         return time.monotonic() - self.started > self.policy.stop
 
-    def signature(self, index: int) -> frozenset:
-        """The moves the plan already holds for the group's deployment."""
-        fixed = self.plan.fixed(self.found[index].deployment)
-        return frozenset((key, move[0]) for key, move in fixed.items())
+    def signature(self, index: int) -> int:
+        """How many moves the plan holds for the group's deployment: moves are only ever
+        added, so the count names the moves."""
+        return len(self.plan.fixed(self.found[index].deployment))
 
     def evaluate(self, index: int, exact: bool) -> None:
         """Value the group now (its exact best set, or an estimate) and push it, or mark it

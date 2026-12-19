@@ -183,10 +183,31 @@ class Transfer(ServiceCase):
         self.restart()
         self.assertEqual(self.client.send("GET", "/_test/export").text, before)
 
+    def test_this_services_own_format_is_checked_by_its_digest_not_authenticated(self):
+        """A document in this service's own format is replayed on trust once its digest
+        matches: its records are not answered again. A digest is a checksum, not a
+        signature, so a changed record under a digest recomputed over it is accepted (plan
+        D11's one weakening, lab/RESULTS.md); the same change under the old digest is not."""
+        busy(self)
+        c = self.client
+        own = json.loads(c.send("GET", "/_test/export").text)
+        before = c.send("GET", "/_test/export").text
+        records = [json.loads(r) for r in own["records"]]
+        at = next(i for i, r in enumerate(records) if '"version":"' in r["response"])
+        records[at]["response"] = records[at]["response"].replace('"version":"', '"version":"9', 1)
+        texts = [*own["records"][:at], canon(records[at]), *own["records"][at + 1:]]
+        stale = dict(own, records=texts)
+        self.refused(c.send("POST", "/_test/import", raw=json.dumps(stale).encode()), 422,
+                     "validation_failed")
+        self.assertEqual(c.send("GET", "/_test/export").text, before)
+        recomputed = dict(stale, digest=digest(canon(own["base"]), texts, own["floor"]))
+        self.assertEqual(c.send("POST", "/_test/import", raw=json.dumps(recomputed).encode()).status, 204)
+        self.assertIn(texts[at], json.loads(c.send("GET", "/_test/export").text)["records"])
+
     def test_a_recomputed_digest_does_not_pass_a_changed_record_of_an_earlier_stage(self):
         """An earlier stage's document is replayed and every answer compared, so a changed
-        answer is refused even when the digest is recomputed. (This service's own format is
-        trusted on its digest: its records are not answered again on import.)"""
+        answer is refused even when the digest is recomputed (unlike this service's own
+        format, above)."""
         busy(self)
         c = self.client
         own = json.loads(c.send("GET", "/_test/export").text)
