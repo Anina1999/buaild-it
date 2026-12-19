@@ -1,9 +1,9 @@
-# Running Exposure, stage 3
+# Running Exposure, stage 4
 
-From this folder (`stage-3/`), build the image and start it:
+From this folder (`stage-4/`), build the image and start it:
 
 ```sh
-docker build -t exposure-stage-3 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-3
+docker build -t exposure-stage-4 . && docker run --rm -e PORT=8080 -p 8080:8080 exposure-stage-4
 ```
 
 The service answers `GET http://localhost:8080/health` with `200` once it is ready, and serves
@@ -13,7 +13,7 @@ Nothing else is needed: no environment file, no volume, no network access at run
 - `PORT` — the port the service listens on inside the container (default `8080`).
 - `DATA_DIR` — where the state is kept (default `/var/lib/exposure`, inside the container).
   State survives a restart of the same container, including `docker restart --signal KILL`.
-- `POST /_test/import` takes this service's own export and a stage-1 or stage-2 service's export.
+- `POST /_test/import` takes this service's own export and a stage-1, stage-2 or stage-3 service's export.
 
 ## Tests
 

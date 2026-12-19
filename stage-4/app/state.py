@@ -461,7 +461,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if body["day"] < self.day:
             deployment.scanned(body["day"], self.n, running)
             self.rerun(deployment, before)
-            self.relive(deployment)
+            self.relive(deployment, body["day"])
             self.forget()
             return {"deployment": deployment.record()} if answer else None
         deployment.scanned(body["day"], self.n, running)
@@ -496,24 +496,34 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if key not in before:
                 self.runs.setdefault(key, set()).add(deployment.deployment_id)
 
-    def relive(self, deployment: Deployment) -> None:  # pylint: disable=too-many-locals,too-many-branches
-        """A late scan: the deployment's exposures worked out again from its first scan,
-        moment by moment, with every advisory of every package it ever ran as it was at
-        each moment. Spans found again keep their ordinals; the others die or are born at
-        this request's ordinal."""
-        events: list[tuple] = [(day, n, 0, snapshot) for day, n, snapshot in deployment.scans]
-        packages = {key for _, _, snapshot in deployment.scans for key in snapshot.running}
+    def relive(self, deployment: Deployment, late: int) -> None:  # pylint: disable=too-many-locals,too-many-branches
+        """A late scan, dated `late`: the deployment's exposures worked out again from its
+        moment on, with every advisory as it was at each moment. Every other request stored
+        is dated `late` or before (so it came before this one) or after `late`: the account
+        up to the end of day `late` stands, and what was open then is where the work starts.
+        Spans found again keep their ordinals; the others die or are born at this request's
+        ordinal."""
+        n = self.n
+        scans = deployment.scans
+        index = bisect.bisect_left(scans, (late, n))
+        running = scans[index - 1][2].running             # what ran just before this scan
+        touched = [span for span in deployment.spans
+                   if span[5] == LATER and span[0] != span[1] and span[1] > late]
+        held: dict[str, list] = {}                         # advisory -> [opened, closed, advisory]
+        for span in touched:
+            if span[0] <= late:
+                held[span[3]] = [span[0], LATER, span[3]]
+        made: list[list] = list(held.values())
+        events: list[tuple] = [(day, m, 0, snapshot) for day, m, snapshot in scans[index:]]
+        packages = set(running).union(*(snapshot.running for _, _, snapshot in scans[index:]))
         for key in packages:
             for advisory_id in self.packages[key].advisories:
                 advisory = self.advisories[advisory_id]
-                events += [(day, n, 1, advisory) for day, n, *_ in advisory.revisions]
-                if advisory.withdrawn is not None:
+                events += [(day, m, 1, advisory) for day, m, *_ in advisory.revisions if day > late]
+                if advisory.withdrawn is not None and advisory.withdrawn[0] > late:
                     events.append((*advisory.withdrawn, 1, advisory))
         events.sort(key=lambda e: e[:2])
-        running: dict = {}
-        held: dict[str, list] = {}                   # advisory -> [opened, closed]
-        made: list[list] = []
-        for day, n, what, thing in events:
+        for day, m, what, thing in events:
             if what == 0:
                 check = set()
                 for key in thing.running.keys() | running.keys():
@@ -526,7 +536,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 check = [thing]
             for advisory in check:
                 version = running.get(advisory.key)
-                ranges = None if version is None else advisory.covering(day, n)
+                ranges = None if version is None else advisory.covering(day, m)
                 covers = ranges is not None and any(inside(version[1], low, high)
                                                     for low, high in ranges)
                 span = held.get(advisory.advisory_id)
@@ -537,37 +547,32 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     span[1] = day
                     del held[advisory.advisory_id]
         found = Counter((a, opened, closed) for opened, closed, a in made if opened != closed)
-        deployment_id, n = deployment.deployment_id, self.n
+        deployment_id = deployment.deployment_id
         kept: dict[tuple, list] = {}
-        for span in deployment.spans:
-            if span[5] != LATER or span[0] == span[1]:
-                continue
+        for span in touched:
             triple = (span[3], span[0], span[1])
             if found[triple] > 0:
                 found[triple] -= 1
                 kept.setdefault(triple, []).append(span)
             else:
                 span[5] = n
-        alive = []
+        for advisory_id in list(deployment.exposures):
+            del self.current[deployment_id, advisory_id]
+        deployment.exposures = {}
+        deployment._order = None              # pylint: disable=protected-access
         for opened, closed, advisory_id in made:
             if opened == closed:
                 continue
             triple = (advisory_id, opened, closed)
             if kept.get(triple):
-                alive.append(kept[triple].pop())
+                span = kept[triple].pop()
             else:
                 span = [opened, closed, deployment_id, advisory_id, n, LATER]
                 self.spans.append(span)
                 deployment.spans.append(span)
-                alive.append(span)
-        for advisory_id in list(deployment.exposures):
-            del self.current[deployment_id, advisory_id]
-        deployment.exposures = {}
-        deployment._order = None              # pylint: disable=protected-access
-        for span in alive:
-            if span[1] == LATER:
-                deployment.exposures[span[3]] = span[0]
-                self.current[deployment_id, span[3]] = span
+            if closed == LATER:
+                deployment.exposures[advisory_id] = opened
+                self.current[deployment_id, advisory_id] = span
 
     def change(self, deployment_id: str, body: dict) -> dict:
         """`POST /deployments/{id}/changes`."""

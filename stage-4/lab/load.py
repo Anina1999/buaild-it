@@ -124,8 +124,14 @@ def spelled(ecosystem: str, text: str) -> str:
             "crane": f"0:{text}"}[ecosystem]
 
 
-def build(api: Http, shape: str, rng: random.Random) -> dict:
-    """Reset and load the full volume; returns what the measurements need."""
+def build(api: Http, shape: str, rng: random.Random, revisions: bool = False) -> dict:  # pylint: disable=too-many-locals,too-many-statements,too-many-branches
+    """Reset and load the full volume; returns what the measurements need. `revisions`
+    (stage 4): every advisory amended (ranges or severity) or withdrawn after it is
+    published, some exploit flags dated back (`since`), 8 % of scans arriving 1-14 days
+    late, and acceptances of open exposures; drawn from their own random stream, so the
+    rest of the history is the same as without them."""
+    later = random.Random(f"{shape} revisions")
+    pending: dict[int, list] = {}                 # day -> (path, body) of stage-4 requests
     teams = [{"team_id": f"t{i:02}", "token": f"load-team-{i}"} for i in range(20)]
     deployments = [{"deployment_id": f"d{i:03}", "team_id": f"t{i % 20:02}",
                     "criticality": rng.randint(1, 5),
@@ -183,13 +189,38 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         packages_run = [{"ecosystem": e, "package": p,
                          "version": spelled(e, v) if rng.random() < 0.2 else v}
                         for (e, p), v in sorted(running[deployment_id].items())]
+        if revisions and scan_day and later.random() < 0.08:
+            scan_day = max(0, scan_day - later.randint(1, 14))      # a late report
         assert api.call("POST", f"/deployments/{deployment_id}/scans", SCANNER,
                         {"day": scan_day, "packages": packages_run}, "auto")[0] == 200
 
     plan_times = []
+    flagged: set[str] = set()
     for day in range(180):                        # a quarter of history, day by day
         for body in advisories.get(day, ()):
             assert api.call("POST", "/advisories", FEED, {**body, "day": day}, "auto")[0] == 201
+            if revisions:
+                when, roll, e = day + later.randint(1, 20), later.random(), body["ecosystem"]
+                if roll < 0.3:
+                    low, high = sorted(later.sample(range(len(releases[e, body["package"]]) + 1), 2))
+                    change = {"ranges": [{"introduced": version(low, e), "fixed": version(high, e)}]}
+                elif roll < 0.9:
+                    change = {"severity": later.randint(0, 100)}
+                else:
+                    change = None
+                path = f"/advisories/{body['advisory_id']}/" + ("withdrawal" if change is None
+                                                                else "amendments")
+                pending.setdefault(when, []).append((path, {**(change or {}), "day": when}))
+        for path, body in pending.pop(day, ()):
+            api.call("POST", path, FEED, body, "auto")
+        if revisions:
+            published = [b["advisory_id"] for d in range(day + 1) for b in advisories.get(d, ())]
+            for advisory_id in later.sample(published, min(2, len(published))):
+                if advisory_id not in flagged:
+                    flagged.add(advisory_id)
+                    first = int(advisory_id[4:]) * 180 // 600       # its publication day
+                    api.call("POST", f"/advisories/{advisory_id}/exploited", FEED,
+                             {"day": day, "since": max(first, day - later.randint(0, 7))}, "auto")
         moved = set(running) if day == 0 else set(rng.sample(sorted(running), 40))
         for d in sorted(moved):
             if day:
@@ -204,6 +235,13 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
             assert api.call("POST", "/freezes", OPS, {"deployment_id": d, "from": day,
                                                       "until": day + rng.randint(0, 6), "day": day},
                             "auto")[0] == 201
+        if revisions:
+            for d in later.sample(sorted(running), 5):
+                rows = api.call("GET", f"/exposures?deployment_id={d}&limit=3", OPS)[1]["exposures"]
+                if rows:
+                    api.call("POST", "/acceptances", OPS, {
+                        "deployment_id": d, "advisory_id": rows[0]["advisory_id"],
+                        "until": day + 30, "day": day}, "auto")
         status, plan, took = api.call("POST", "/plans", OPS, {"day": day, "slots": 18 if day % 7 < 5 else 6},
                                       "auto")
         assert status == 201, (status, plan)
@@ -213,7 +251,8 @@ def build(api: Http, shape: str, rng: random.Random) -> dict:
         for d in sorted({u["deployment_id"] for u in plan["plan"]["upgrades"]}):
             scan(d, day + 1)
     day = 180
-    return {"day": day, "deployments": deployments, "teams": teams, "plan_times": plan_times}
+    return {"day": day, "deployments": deployments, "teams": teams, "plan_times": plan_times,
+            "revisions": revisions}
 
 
 def measure(api: Http, built: dict) -> None:

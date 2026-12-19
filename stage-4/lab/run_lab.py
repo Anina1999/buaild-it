@@ -1,16 +1,17 @@
-"""The lab: play seeded quarters of `world_3` against the service in process, once with
-stage 3's starting policy and once with a candidate, and compare the quarters' losses.
+"""The lab: play seeded quarters of `world_4` (or an earlier world) against the service in
+process, once with the stage's starting policy and once with a candidate, and compare the
+quarters' losses.
 
     python lab/run_lab.py --test-dir <kickoff>/challenges/exposure/test --seeds 101-108
-    python lab/run_lab.py --test-dir ... --seeds 101-103 --profile shared
+    python lab/run_lab.py --test-dir ... --seeds 101-103 --profile interrupted
     python lab/run_lab.py --test-dir ... --seeds 1-6 --try slack=4,lam=0     # tune Regret
-    python lab/run_lab.py --test-dir ... --seeds 1-6 --control  # what requirements demand
-    python lab/run_lab.py --test-dir ... --seeds 101-104 --world 2          # stage 2 still
+    python lab/run_lab.py --test-dir ... --seeds 1-6 --control   # blind to what stage 4 adds
+    python lab/run_lab.py --test-dir ... --seeds 101-104 --world 3          # stage 3 still
 
-Needs the kickoff's `world_3.py`, `world_2.py`, `world_1.py` and `held.py` (and httpx, which
-`world_1` imports). Every quarter ends with `audit`, which for `world_3` reads the past too;
-a broken rule raises and the row says so. The lab skips fsync: it measures plans, not
-durability.
+Needs the kickoff's `world_4.py` ... `world_1.py` and `held.py` (and httpx, which `world_1`
+imports). Every quarter ends with `audit`, which from `world_3` on reads the past too and
+for `world_4` also what was known; a broken rule raises and the row says so. The lab skips
+fsync: it measures plans, not durability.
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ def seeds(text: str) -> list[int]:
 
 
 def control(state, day: int, slots: int) -> list[dict]:
-    """The chosen policy blind to requirements: every set is a single move."""
+    """The chosen policy blind to requirements: every set is a single move (stage 3)."""
     real = planner.broken
     planner.broken = bundles.broken = lambda *_: None
     try:
@@ -50,21 +51,31 @@ def control(state, day: int, slots: int) -> list[dict]:
         planner.broken = bundles.broken = real
 
 
+def unaccepting(state, day: int, slots: int) -> list[dict]:
+    """The chosen policy blind to acceptances: every exposure owed (stage 3's planner)."""
+    real, state.accepting = state.accepting, set()
+    try:
+        return planner.POLICY(state, day, slots)
+    finally:
+        state.accepting = real
+
+
 def play(job: tuple) -> dict:
     """Play one quarter with one policy; the row of the table."""
     test_dir, seed, size, name, params, stage, profile = job
     sys.path.insert(0, test_dir)
     sim = __import__(f"world_{stage}")
     os.fsync = lambda fd: None
-    policy = {"baseline": planner.baseline, "control": control}.get(name) \
-        or planner.Regret(**params)
-    shape = {"profile": profile} if stage == 3 else {}
-    sizes = (sim.largest(profile) if stage == 3 else sim.largest()) if size == "largest" else {}
+    policy = {"baseline": planner.baseline,
+              "control": unaccepting if stage == 4 else control}.get(name) or planner.Regret(**params)
+    shape = {"profile": profile} if stage >= 3 else {}
+    sizes = (sim.largest(profile) if stage >= 3 else sim.largest()) if size == "largest" else {}
     quarter = sim.make_quarter(seed, **sizes, **shape)
     service = InProcess(policy, error=sim.WorldError)
     started = time.monotonic()
-    row = {"seed": seed, "size": size if stage == 3 and profile == "standard" else
-           f"{size} {profile}" if stage == 3 else f"{size} world_2", "policy": name, "params": params}
+    row = {"seed": seed, "size": size if stage == 4 and profile == "standard" else
+           f"{size} {profile}" if stage == 4 else f"{size} {profile} world_3" if stage == 3
+           else f"{size} world_2", "policy": name, "params": params}
     try:
         world = sim.World(quarter, service, stage)
         world.play()
@@ -85,8 +96,9 @@ def main() -> None:
     parser.add_argument("--size", choices=SIZES, default="default")
     parser.add_argument("--grid", action="store_true", help="try every slack and lam")
     parser.add_argument("--control", action="store_true", help="also play the control policy")
-    parser.add_argument("--profile", default="standard", choices=("standard", "shared", "staggered"))
-    parser.add_argument("--world", type=int, default=3, choices=(2, 3))
+    parser.add_argument("--profile", default="standard",
+                        choices=("standard", "shared", "staggered", "interrupted"))
+    parser.add_argument("--world", type=int, default=4, choices=(2, 3, 4))
     parser.add_argument("--try", dest="tries", action="append", default=[],
                         help="a Regret setting to compare, e.g. slack=1,lam=0.5")
     parser.add_argument("--jobs", type=int, default=3)
@@ -114,7 +126,8 @@ def main() -> None:
         score = None
         if row["loss"] is not None and start.get(row["seed"]):
             score = held.quarter_score(row["loss"], start[row["seed"]])
-        label = {"baseline": "", "control": "control (no requirements)"}.get(row["policy"]) \
+        label = {"baseline": "", "control": "control (blind to acceptances)" if args.world == 4
+                 else "control (no requirements)"}.get(row["policy"]) \
             or ", ".join(f"{k}={v}" for k, v in row["params"].items())
         if row["policy"] != "baseline":
             means.setdefault(label, []).append(score or 0.0)
