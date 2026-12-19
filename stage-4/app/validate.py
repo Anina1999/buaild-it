@@ -271,9 +271,43 @@ def advisory_body(body) -> dict:
 
 
 def day_body(body) -> dict:
-    """`POST /advisories/{id}/exploited` (spec §7)."""
+    """A body of `day` only: `POST /advisories/{id}/withdrawal` (stage 4)."""
     obj(body, ("day",))
     day(body["day"])
+    return body
+
+
+def exploit_body(body) -> dict:
+    """`POST /advisories/{id}/exploited` (spec §7); `since` (stage 4) a day from 0 to the
+    flag's `day`."""
+    obj(body, ("day",), ("since",))
+    day(body["day"])
+    if "since" in body:
+        integer(body["since"], 0, body["day"], "since")
+    return body
+
+
+def amendment_body(body, kind: str) -> dict:
+    """`POST /advisories/{id}/amendments` (stage 4): `day` and at least one of `ranges`
+    (in the advisory's ecosystem `kind`) and `severity`, each as in §7."""
+    obj(body, ("day",), ("ranges", "severity"))
+    day(body["day"])
+    if "ranges" not in body and "severity" not in body:
+        raise Invalid("an amendment needs ranges or severity")
+    if "ranges" in body:
+        ranges(body["ranges"], kind)
+    if "severity" in body:
+        integer(body["severity"], 0, 100, "severity")
+    return body
+
+
+def acceptance_body(body) -> dict:
+    """`POST /acceptances` (stage 4): `until` a day, at least `day`."""
+    obj(body, ("deployment_id", "advisory_id", "until", "day"))
+    ident(body["deployment_id"], "deployment_id")
+    ident(body["advisory_id"], "advisory_id")
+    day(body["day"])
+    integer(body["until"], body["day"], None, "until")
     return body
 
 
@@ -320,7 +354,7 @@ def plan_body(body) -> dict:
 def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | None, str | None]:
     """`GET /exposures`'s `limit`, `after` (spec §9) and `ecosystem` (stage 2).
     `deployment_id` is checked as an id of the path, before this."""
-    for name in ("limit", "after", "deployment_id", "ecosystem", "as_of"):
+    for name in ("limit", "after", "deployment_id", "ecosystem", "as_of", "known"):
         if len(query.get(name, ())) > 1:
             raise Invalid(f"{name} given twice")
     limit = 100
@@ -341,12 +375,13 @@ def exposure_query(query: dict[str, list[str]]) -> tuple[int, tuple[str, str] | 
     return limit, after, kind
 
 
-def as_of(query: dict[str, list[str]]) -> int | None:
-    """The `as_of` query parameter (stage 3): a day written as digits, given once, or None.
-    Its bounds (the highest accepted day, the floor of a takeover) are the state's."""
-    given = query.get("as_of")
+def as_of(query: dict[str, list[str]], name: str = "as_of") -> int | None:
+    """The `as_of` query parameter (stage 3), or `known` (stage 4): a day written as
+    digits, given once, or None. Its bounds (the highest accepted day, the floor of a
+    takeover) are the state's."""
+    given = query.get(name)
     if given is None:
         return None
     if len(given) != 1 or not given[0].isascii() or not given[0].isdigit() or len(given[0]) > 9:
-        raise Invalid("as_of must be a day")
+        raise Invalid(f"{name} must be a day")
     return int(given[0])

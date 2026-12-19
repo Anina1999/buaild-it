@@ -58,6 +58,13 @@ class Package:  # pylint: disable=too-many-instance-attributes
         self._holding = {}
         return 1 << (len(self.advisories) - 1)
 
+    def change_ranges(self, bit: int, ranges: list[tuple]) -> None:
+        """An advisory's ranges from now on (stage 4: an amendment; none, a withdrawal)."""
+        self.ranges[bit.bit_length() - 1] = ranges
+        self._points = None
+        self._live_masks = self._suffix = self._distinct = None
+        self._holding = {}
+
     # ---- cells ---------------------------------------------------------------------------
 
     def _cells(self) -> None:

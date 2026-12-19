@@ -79,14 +79,15 @@ class CheckOrder(ServiceCase):
         self.refused(c.post("/deployments/d1/scans", SCANNER, scan(0), key=""), 422, "validation_failed")
         self.refused(c.post("/deployments/d1/scans", SCANNER, scan(0), key="x" * 201), 422, "validation_failed")
         self.ok(c.post("/deployments/d1/scans", SCANNER, scan(0), key="x" * 200))
-        self.ok(c.post("/deployments/d2/scans", SCANNER, scan(5), key="k-five"))
+        self.ok(c.post("/deployments/d2/scans", SCANNER, scan(20), key="k-twenty"))
         # a repeated key is recognised before stale_time
-        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(1), key="k-five"), 409,
+        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(1), key="k-twenty"), 409,
                      "idempotency_key_reuse")
-        self.ok(c.post("/deployments/d2/scans", SCANNER, scan(5), key="k-five"))
-        # stale_time before the state the request needs (an unreleased version)
-        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(4, libz="7.7.7")), 409, "stale_time")
-        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(5, libz="7.7.7")), 409, "unknown_release")
+        self.ok(c.post("/deployments/d2/scans", SCANNER, scan(20), key="k-twenty"))
+        # stale_time (a scan more than 14 days back, stage 4) before the state the request
+        # needs (an unreleased version)
+        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(5, libz="7.7.7")), 409, "stale_time")
+        self.refused(c.post("/deployments/d1/scans", SCANNER, scan(6, libz="7.7.7")), 409, "unknown_release")
 
     def test_every_keyed_post_needs_a_key(self):
         self.libz()
@@ -138,7 +139,7 @@ class Endpoints(ServiceCase):
         self.assertEqual(got, {"advisory_id": "A1", "ecosystem": "plain", "package": "nothing-yet",
                                "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}],
                                "severity": 75, "likelihood": 100, "published_day": 0,
-                               "exploited_day": None})
+                               "exploited_day": None, "amended_day": None, "withdrawn_day": None})
         self.refused(c.post("/advisories", FEED, advisory()), 409, "already_exists")
         self.assertEqual(self.ok(c.get("/advisories/A1", OPS))["advisory"], got)
         self.refused(c.get("/advisories/A2", OPS), 404, "not_found")
@@ -241,7 +242,8 @@ class Exposures(ServiceCase):
         self.assertEqual(rows, {"has_more": False, "exposures": [{
             "deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
             "version": "1.0.0", "via": ["libz"],
-            "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False}]})
+            "opened_day": 0, "fix_by": 30, "exploited": False, "overdue": False,
+        "accepted_until": None}]})
         # a new version inside the same range keeps the exposure and its days
         self.ok(c.post("/deployments/d1/scans", SCANNER, scan(3, libz="1.1.0")))
         row = self.ok(c.get("/exposures", OPS))["exposures"][0]

@@ -40,14 +40,15 @@ class Group:
 
 
 def groups(state: State, day: int, masks: dict | None = None) -> list[Group]:
-    """Every group that has a closing upgrade on `day`, in (deployment, package) order;
-    each deployment's `held_masks` that were read go into `masks`."""
+    """Every group that has a closing upgrade on `day` for an exposure not accepted on
+    `day` (stage 4), in (deployment, package) order; each deployment's `held_masks` that
+    were read go into `masks`."""
     found = []
     for deployment_id in state.order:
         deployment = state.deployments[deployment_id]
         if not deployment.exposures or not deployment.windowed(day) or deployment.frozen(day):
             continue
-        held_now = held_masks(state, deployment)
+        held_now = held_masks(state, deployment, day)
         if masks is not None:
             masks[deployment_id] = held_now
         for key, held in sorted(held_now.items()):
@@ -58,10 +59,14 @@ def groups(state: State, day: int, masks: dict | None = None) -> list[Group]:
     return found
 
 
-def held_masks(state: State, deployment: Deployment) -> dict[tuple, int]:
-    """(ecosystem, package) -> bitmask of the advisories the deployment is exposed to."""
+def held_masks(state: State, deployment: Deployment, day: int | None = None) -> dict[tuple, int]:
+    """(ecosystem, package) -> bitmask of the advisories the deployment is exposed to; with
+    `day`, only the exposures not accepted on `day` (stage 4: no plan owes them)."""
     held: dict[tuple, int] = {}
+    accepted = day is not None and deployment.deployment_id in state.accepting
     for advisory_id in deployment.exposures:
+        if accepted and state.accepted_until(deployment.deployment_id, advisory_id, day) is not None:
+            continue
         advisory = state.advisories[advisory_id]
         held[advisory.key] = held.get(advisory.key, 0) | advisory.bit
     return held
@@ -233,6 +238,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         self.problems: dict[tuple, tuple] = {}
         self.gains: dict[tuple, float] = {}         # shared slot -> positive values that use it
         self.horizons: dict[str, int] = {}          # deployment -> days its sets are valued over
+        self.wholes: dict[str, dict] = {}           # deployment -> held masks, accepted included
 
     def run(self) -> list[dict]:
         """Fill the plan: first by value (groups ranked by an estimate, a group's exact set
@@ -550,6 +556,7 @@ class Selection:  # pylint: disable=too-many-instance-attributes
         if horizon is None:
             horizon = self.horizons[deployment.deployment_id] = gap(deployment, self.day) + self.policy.slack
         held = self.held[deployment.deployment_id]
+        whole = self.whole(deployment)
         total = 0.0
         for key, (version, _) in moves.items():
             package = self.state.packages[key]
@@ -561,8 +568,19 @@ class Selection:  # pylint: disable=too-many-instance-attributes
             for bit in bits(mine & ~mask):
                 opened = deployment.exposures[package.advisories[bit]]
                 total += deployment.criticality * factor[bit] * days(horizon, opened + band[bit] - self.day)
-            total -= deployment.criticality * sum(map(fresh.__getitem__, bits(mask & ~mine)))
+            total -= deployment.criticality * sum(map(fresh.__getitem__,
+                                                       bits(mask & ~whole.get(key, 0))))
         return total
+
+    def whole(self, deployment: Deployment) -> dict[tuple, int]:
+        """`held_masks` of every exposure of the deployment, accepted ones included: a move
+        that keeps an accepted exposure opens nothing new."""
+        if deployment.deployment_id not in self.state.accepting:
+            return self.held[deployment.deployment_id]
+        found = self.wholes.get(deployment.deployment_id)
+        if found is None:
+            found = self.wholes[deployment.deployment_id] = held_masks(self.state, deployment)
+        return found
 
     def package_factors(self, package: Package) -> tuple[list[float], list[int]]:
         """Per advisory of `package` (by bit): severity times the exploit factor, and the

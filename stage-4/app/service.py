@@ -1,5 +1,5 @@
 """The service without sockets: `App.handle(method, target, headers, body)` answers one
-request (spec §4–§13, stages 2 and 3).
+request (spec §4–§13, stages 2, 3 and 4).
 
 Every request runs under one lock. A request is checked in the order of spec §4: the
 token, what the caller may do, the ids in the path, the body, a repeated key, `stale_time`,
@@ -22,12 +22,13 @@ from typing import Callable
 from urllib.parse import parse_qs, unquote
 
 from . import planner, validate
-from .state import Refusal, State
+from .state import LATE, Refusal, State
 from .store import Log
 from .validate import Invalid
 
-FORMAT = "exposure-state/3"
-FORMATS = ("exposure-state/1", "exposure-state/2", FORMAT)   # takeovers of earlier stages
+FORMAT = "exposure-state/4"
+EARLIER = ("exposure-state/1", "exposure-state/2", "exposure-state/3")   # takeovers
+OWN_TEXT = "exposure-state/3"               # from stage 3 on, records are their log text
 FLOOR = '{"floor":'                         # the log record of a takeover's first readable day
 # The state lives as long as the process; the collector is told so (`gc.freeze`) after a
 # rebuild and every SETTLED records, so a full collection never walks it mid-request.
@@ -70,12 +71,15 @@ ROUTES = {
     "tokens": Route("POST", ("tokens",), ("ops",), 200, validate.token_body),
     "release": Route("POST", ("releases",), ("feed",), 201, validate.release_body),
     "advise": Route("POST", ("advisories",), ("feed",), 201, validate.advisory_body),
-    "exploit": Route("POST", ("advisories", ID, "exploited"), ("feed",), 200, validate.day_body),
+    "exploit": Route("POST", ("advisories", ID, "exploited"), ("feed",), 200, validate.exploit_body),
+    "amend": Route("POST", ("advisories", ID, "amendments"), ("feed",), 200, validate.amendment_body),
+    "withdraw": Route("POST", ("advisories", ID, "withdrawal"), ("feed",), 200, validate.day_body),
     "advisory": Route("GET", ("advisories", ID), ("ops",)),
     "scan": Route("POST", ("deployments", ID, "scans"), ("scanner",), 200, validate.scan_body),
     "change": Route("POST", ("deployments", ID, "changes"), ("ops",), 200, validate.change_body),
     "yank": Route("POST", ("yanks",), ("feed",), 200, validate.yank_body),
     "freeze": Route("POST", ("freezes",), ("team", "ops"), 201, validate.freeze_body),
+    "accept": Route("POST", ("acceptances",), ("team", "ops"), 201, validate.acceptance_body),
     "deployment": Route("GET", ("deployments", ID), ("team", "ops")),
     "exposures": Route("GET", ("exposures",), ("team", "ops")),
     "plan": Route("POST", ("plans",), ("ops",), 201, validate.plan_body),
@@ -107,12 +111,16 @@ def kind(caller: str) -> str:
     return caller.split(":", 1)[0]
 
 
+UNWRITTEN = {"ecosystem": "plain", "requires": [], "amended_day": None, "withdrawn_day": None}
+
+
 def plainless(value):
-    """`value` without its `"ecosystem": "plain"` and `"requires": []` members, at every
-    depth: an earlier stage never wrote them."""
+    """`value` without its `"ecosystem": "plain"`, `"requires": []`, `"amended_day": null`
+    and `"withdrawn_day": null` members, at every depth: an earlier stage never wrote
+    them."""
     if isinstance(value, dict):
         return {k: plainless(v) for k, v in value.items()
-                if not (k == "ecosystem" and v == "plain") and not (k == "requires" and v == [])}
+                if k not in UNWRITTEN or v != UNWRITTEN[k]}
     if isinstance(value, list):
         return [plainless(v) for v in value]
     return value
@@ -202,7 +210,7 @@ class App:
         try:
             if route.method == "GET":
                 return 200, dumps(read(state, name, ids, caller, params))
-            parsed = route.body(validate.parse_json(body))
+            parsed = checked(state, name, ids, validate.parse_json(body))
             key = validate.idempotency_key(headers("Idempotency-Key"))
         except Invalid as problem:
             return error(422, "validation_failed", str(problem))
@@ -251,10 +259,10 @@ class App:
                 state, records = self.replay(base, [], 0), []
             else:
                 document = json.loads(body)
-                base, records, floor = self.imported(document)
-                state = self.replay(base, records, floor,
-                                    document["records"] if floor is None else None,
-                                    trusted=floor is not None)   # its own format, digest checked
+                base, records, floor, parsed = self.imported(document)
+                # its own format is trusted on its digest; an earlier stage's is replayed
+                # and every answer compared
+                state = self.replay(base, records, floor, parsed, trusted=floor is not None)
         except Exception as problem:  # pylint: disable=broad-exception-caught  # spec §13: anything else is 422
             return error(422, "validation_failed", f"{type(problem).__name__}: {problem}"[:300])
         kept = ([base] if base is not None else []) + \
@@ -274,19 +282,21 @@ class App:
                 f'"digest":"{digest(self.base, self.records, self.floor)}"}}')
 
     @staticmethod
-    def imported(document) -> tuple[str | None, list[str], int | None]:
-        """The base, records and floor of an exported document (the floor None for an
-        earlier stage's, which takes the highest day it accepted); `Invalid` for anything
-        else."""
+    def imported(document) -> tuple[str | None, list[str], int | None, list | None]:
+        """The base, records, floor and parsed records of an exported document: for this
+        service's format its floor and no parsed records (it replays on trust); for an
+        earlier stage's no floor (it takes the highest day it accepted) and the records to
+        replay and compare. `Invalid` for anything else."""
         validate.obj(document, ("format", "base", "records", "digest"), ("floor",),
                      what="document")
-        if document["format"] not in FORMATS or not isinstance(document["records"], list):
+        given = document["format"]
+        if (given != FORMAT and given not in EARLIER) or not isinstance(document["records"], list):
             raise Invalid("not a document this service exported")
         floor = None
-        if document["format"] == FORMAT:
+        if given in (FORMAT, OWN_TEXT):
             floor = validate.integer(document.get("floor"), 0, None, "floor")
         elif "floor" in document:
-            raise Invalid("an earlier stage's document has no floor")
+            raise Invalid("a stage-1 or stage-2 document has no floor")
         base = None if document["base"] is None else canon(document["base"])
         if floor is None:
             records = [canon(r) for r in document["records"]]
@@ -298,7 +308,11 @@ class App:
             raise Invalid("records without a reset")
         if document["digest"] != digest(base, records, floor):
             raise Invalid("the document's digest does not match")
-        return base, records, floor
+        if given == FORMAT:
+            return base, records, floor, None
+        parsed = document["records"] if given != OWN_TEXT else \
+            [validate.parse_json(r.encode()) for r in records]
+        return base, records, None, parsed
 
 
 def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: dict) -> str:
@@ -313,7 +327,7 @@ def unknown_ids(state: State, name: str, ids: list[str], caller: str, params: di
         found = state.deployments.get(deployment_id)
         if found is None or (kind(caller) == "team" and caller != f"team:{found.team_id}"):
             return "no such deployment"
-    if name in ("exploit", "advisory") and ids[0] not in state.advisories:
+    if name in ("exploit", "advisory", "amend", "withdraw") and ids[0] not in state.advisories:
         return "no such advisory"
     return ""
 
@@ -327,16 +341,18 @@ def read(state: State, name: str, ids: list[str], caller: str, params: dict) -> 
         return {"deployment": state.deployments[ids[0]].record(
             None if day is None or day >= state.day else day)}
     if name == "summary":
-        return state.summary(past(state, params))
+        day = past(state, params)
+        return state.summary(day, known(state, params, day))
     limit, after, ecosystem = validate.exposure_query(params)
     day = past(state, params)
+    cut = known(state, params, day)
     if "deployment_id" in params:
         scope = params["deployment_id"]
     elif kind(caller) == "team":
         scope = state.by_team[caller.split(":", 1)[1]]
     else:
         scope = state.order
-    return state.list_exposures(scope, limit, after, ecosystem, day)
+    return state.list_exposures(scope, limit, after, ecosystem, day, cut)
 
 
 def past(state: State, params: dict) -> int | None:
@@ -346,6 +362,24 @@ def past(state: State, params: dict) -> int | None:
     if day is not None and not state.floor <= day <= state.day:
         raise Invalid("as_of must be a day from the first readable day to the highest accepted day")
     return day
+
+
+def known(state: State, params: dict, day: int | None) -> float:
+    """The cut a `known` names (stage 4): with `as_of`, a day from `as_of` to the highest
+    accepted day, else `Invalid`; everything known now without it."""
+    found = validate.as_of(params, "known")
+    if found is None:
+        return state.cut(None)
+    if day is None or not day <= found <= state.day:
+        raise Invalid("known needs as_of and must be a day from as_of to the highest accepted day")
+    return state.cut(found)
+
+
+def checked(state: State, name: str, ids: list[str], body) -> dict:
+    """A keyed POST's body, checked; an amendment's ranges in its advisory's ecosystem."""
+    if name == "amend":
+        return validate.amendment_body(body, state.advisories[ids[0]].ecosystem)
+    return ROUTES[name].body(body)
 
 
 def execute(state: State, who: str, key: str, path: str, name: str, ids: list[str],  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -360,20 +394,29 @@ def execute(state: State, who: str, key: str, path: str, name: str, ids: list[st
             return stored[2], stored[3], None
         return (*error(409, "idempotency_key_reuse",
                        "this key was used with another body or path"), None)
-    if body["day"] < state.day:
-        status, text = error(409, "stale_time", "day is older than the highest accepted day")
+    state.stored()
+    if stale(state, name, body["day"]):
+        status, text = error(409, "stale_time", "day is older than the service accepts")
     else:
         try:
             status, text = ROUTES[name].status, dumps(apply(state, who, name, ids, body, policy))
         except Refusal as refusal:
             status, text = error(refusal.status, refusal.code, refusal.message)
     if status < 300:
-        state.day = max(state.day, body["day"])
+        state.accepted(body["day"])
     state.keys[(who, key)] = (path, spelled, status, text)
     if not logged:
         return status, text, None
     return status, text, canon({"caller": who, "key": key, "path": path, "body": body,
                                 "status": status, "response": text})
+
+
+def stale(state: State, name: str, day: int) -> bool:
+    """Spec §3, stage 4: a scan may be dated up to 14 days before the highest accepted day,
+    never before a takeover's floor; every other request not before that day."""
+    if name == "scan":
+        return day < state.day - LATE or day < state.floor
+    return day < state.day
 
 
 def spelled_as(body) -> str:
@@ -394,6 +437,12 @@ def apply(state: State, who: str, name: str, ids: list[str], body: dict,  # pyli
         return state.advise(body)
     if name == "exploit":
         return state.exploit(ids[0], body)
+    if name == "amend":
+        return state.amend(ids[0], body)
+    if name == "withdraw":
+        return state.withdraw(ids[0], body)
+    if name == "accept":
+        return state.accept(who, body)
     if name == "scan":
         return state.scan(ids[0], body)
     if name == "change":
@@ -425,10 +474,10 @@ def redo(state: State, record, trusted: bool = False) -> None:
              if f[1].method == "POST"]
     if len(found) != 1 or kind(who) not in found[0][1].callers:
         raise ReplayError("a record names no endpoint its caller may call")
-    name, route, ids = found[0]
+    name, _, ids = found[0]
     if unknown_ids(state, name, ids, who, {}):
         raise ReplayError("a record names an unknown id")
-    body = record["body"] if trusted else route.body(record["body"])
+    body = record["body"] if trusted else checked(state, name, ids, record["body"])
     key = validate.idempotency_key([record["key"]] if isinstance(record["key"], str) else [])
     if (who, key) in state.keys:
         raise ReplayError("a record repeats a key")
@@ -440,12 +489,13 @@ def redo(state: State, record, trusted: bool = False) -> None:
 
     if trusted:
         status = record["status"]
+        state.stored()
         if status < 300:
             if name == "scan":
                 state.scan(ids[0], body, answer=False)     # the most frequent record by far
             else:
                 apply(state, who, name, ids, body, logged)
-            state.day = max(state.day, body["day"])
+            state.accepted(body["day"])
         state.keys[(who, key)] = (path, body, status, response)    # spelled when repeated
         return
     status, text, _ = execute(state, who, key, path, name, ids, body, logged, False)
