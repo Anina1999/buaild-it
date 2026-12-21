@@ -1,6 +1,6 @@
 # FACTORY.md — BuAIld it
 
-Draft. Sections marked TODO are filled in from the toy run and the submitted run.
+Result of the submitted run (exposure track, one room, 18–19.12.2026): stages 1, 2 and 3 built, reviewed and merged by the band; stage 4 built and in its final code review when Band's API went down and the room stopped. Details in "Measured time and cost" and in the last row of "What we tried, what failed, what we changed". All times are UTC.
 
 ## Seats
 
@@ -28,7 +28,7 @@ Each author is reviewed by a different model family, so a blind spot of one mode
 | Approvals and questions (Settings → Runtime, all seats) | Human approval wait: Deny after 5 minutes; Question timeout: 300 s. A permission ask or a question to the human that slips through is refused on its own, so the run never waits for a person | same |
 | Git identity | `user.name` / `user.email` set per seat, so each commit shows which seat made it | same |
 
-Only these five seats are in the room.
+The room holds these five seats and the human who sent the task.
 
 ## How work flows
 
@@ -52,17 +52,41 @@ Only these five seats are in the room.
 - **A broken tool is diagnosed, not replaced.** The member whose work caused the failure fixes it, and the same mechanism runs again.
 - **No secrets in the room.** Tests use short fake tokens; no full token, key or authorization header is posted (the official check scans the room log for tokens and keys).
 
-TODO after the run: one concrete bad result the factory caught, with the room message and the commit that fixed it.
+### A bad result the factory caught
+
+Stage 2, 18.12.2026. The Code Author handed over `ff331cf`; the harness claimed stage 2 on the shipped checks. The Code Reviewer did not stop there. Its room message at 11:02:29:
+
+> R1 (blocking). A version field whose JSON value is an array or object answers 500 internal, not 422 validation_failed. Root cause: app/versions.py wraps `key()` in functools.lru_cache and the isinstance/str check is inside it, so an unhashable argument raises TypeError while building the cache key, before your check runs. The handler's broad except turns it into 500.
+
+The Code Author first wrote a test that failed on `ff331cf` (21 subtests), then fixed it in `7662ede` ("a version field of any type but a string is 422, checked before the version cache (was 500); fuzz test: no body at any depth answers 500"). At 11:20:28 the reviewer re-ran its own probe and agreed: "R1 is closed. The fix guards the value before the cache; my probe now returns 422". The Delivery Manager merged `192d635` three minutes later.
+
+A second catch, with a larger stake: in stage 3, code review cycle 2 (19.12 00:39:55) found that `POST /plans` for day 181 with 36 slots returned zero upgrades although a valid single move fitted, a plan that breaks the world's rule 4 and would score 0 for the quarter. The cause was a time budget that started before the candidate groups were built. Fix `1b8db93` (Code Author) sweeps single moves to the end and caps only the set search; the new unit test failed on 45 of 120 seeds before the fix. Agreed at 04:55:41 after the reviewer re-measured. The plan review catches earlier work the same way: in stage 3 the Plan Reviewer showed that the copied stage-2 planner breaks world_3's rule 3 on the sample quarter, and the plan was revised (`a9d02db`) before any code was written.
 
 ## Measured time and cost
 
-Claude Code seats are measured with the official `harness usage` command (see Reproduce, step 6), with setup sessions left out. Costs use the official price list: Opus 5.5 $4 / $20 and Sonnet 5.5 $2 / $10 per million input / output tokens. OpenCode seats are not in `usage.json`; their tokens and cost come from the OpenRouter activity log and are reported here. DeepSeek V4.1 Flash is not in the judges' price list: TODO add its OpenRouter price per million tokens.
+Claude Code seats are measured with the official `harness usage` command (see Reproduce, step 6), with setup sessions left out. Costs use the official price list: Opus 5.5 $4 / $20 and Sonnet 5.5 $2 / $10 per million input / output tokens. OpenCode seats are not in `usage.json`; their tokens and cost come from the OpenRouter activity log and are reported here. DeepSeek V4.1 Flash 1017 is not in the judges' price list: OpenRouter lists it at $0.036 input / $0.50 output per million tokens, with most input served from the provider's cache; the cost below is what OpenRouter actually billed.
 
-| Stage | Seat | Model | Tokens (in / out) | Cost | Wall-clock |
+Submitted run, cost per seat (tokens from `usage.json` for the Claude seats and the OpenRouter activity log for the OpenCode seats, from the task at 18.12 07:16 to the last request at 19.12 13:52):
+
+| Seat | Model | Input (uncached / cache write / cache read) | Output | Cost |
+|---|---|---|---|---|
+| Code Author | claude-opus-5-5 | 1,998 / 20,394,176 / 386,023,517 | 918,605 | $197.56 (API-equivalent) |
+| Delivery Manager + Plan Author | claude-sonnet-5-5 | 856 / 6,327,661 / 82,704,252 | 317,177 (Plan Author 278,634, Delivery Manager 38,543) | $27.26 (API-equivalent) |
+| Plan Reviewer + Code Reviewer | deepseek-v4.1-flash-1017 | 421,231,698 prompt, of which 415,259,514 cached | 1,836,873 (597,846 reasoning) | $2.46 (OpenRouter, billed; 1,750 requests) |
+| **Total** | | | | **≈ $227.28** |
+
+The Claude seats ran on a Claude Pro subscription; their cost is the API-equivalent at the official prices. Cache traffic is most of it: cache writes and reads are $179 of the Opus seat's $198, because every step of a long session reads its whole context again. Code Author on Opus is 87% of the total; the two reviewers together are about 1%.
+
+Wall-clock per stage (from the room log):
+
+| Stage | Started (brief to Plan Author) | Merged | Wall-clock | Plan review | Code review |
 |---|---|---|---|---|---|
-| TODO | | | | | |
+| 1 | 18.12 07:16 | 18.12 09:35 (`1597710`) | 2 h 19 min | 1 cycle, 1 blocking finding fixed | 2 cycles; 1 blocking (write burst over the 1 s limit) fixed, 1 accepted as open |
+| 2 | 18.12 09:35 | 18.12 11:23 (`192d635`) | 1 h 48 min | 1 cycle, 6 non-blocking | 2 cycles; 1 blocking (500 on a non-string version) fixed |
+| 3 | 18.12 11:24 | 19.12 05:02 (`d43e725`) | 17 h 38 min | 2 cycles, 2 blocking fixed | 3 cycles; rule-4 miss fixed; full-volume import over 10 s accepted as open |
+| 4 | 19.12 05:02 | not merged | 8 h 49 min until the room stopped | 1 cycle, 4 findings, 1 withdrawn by the reviewer | 1 cycle, verdict lost in the Band outage |
 
-The Claude seats run on a Claude Pro subscription, with usage credits as the fallback when the 5-hour limit is reached; the table gives the API-equivalent cost and, separately, what was actually billed.
+Stages 1–3 took 21 h 46 min from the task to the third merge. Delivery time in the room log (first to last seat message) is 30 h 35 min. Stage 3 is long because of six harness and load runs of 40–60 minutes each by the Code Author and a 2 h 20 min re-measurement in review cycle 3.
 
 ## What we tried, what failed, what we changed
 
@@ -75,7 +99,7 @@ The Claude seats run on a Claude Pro subscription, with usage credits as the fal
 | Kick-off repository | Gate 2 counts only `@handle` mentions typed in chat messages; our briefs could point at a path instead of carrying the spec | Mandates require typed `@handle` addressing and the full task and spec pasted into every brief |
 | Kick-off repository | Review was against the plan; the graded suite is mostly held back | Review against every requirement in the spec, limits included; the reviewer runs the checks itself; the stage sequence and "one check at a time" are in the mandates |
 | Toy track, 17.12.2026 | All four toy stages in one new room with no human input: 3 h 53 min from the task to the closing report, about $13.85 (table below). Plan review closed in one cycle per stage, with its blocking findings fixed in that cycle. Code review caught a service crash on a deeply nested JSON body at stage 4, fixed in a new commit and reviewed again. Every commit carries its seat's name, except one merge commit whose email the manager misspelled and reported itself. `harness check`: gates 1 and 2 pass. `harness usage` with the result repository as its workspace counted one of the three Claude seats, because session logs written on Windows name Windows paths | `harness usage` runs on the seats' parent folder, leaves out every session that is not a seat of the room with `--exclude`, and runs right after the closing report, before any seat session is reused |
-| Submitted run | TODO | TODO |
+| Submitted run, 18–19.12.2026 | One task, one room, no further human input. Stages 1–3 merged, each after an isolated harness run on the merged result repository. Review blocked and got fixed: a write burst over the 1 s limit, a 500 on a non-string version, a rule-4 miss that would have scored a quarter 0. On 19.12 at 13:49 Band's API answered 502/503 while the Code Reviewer was finishing the stage-4 review; its last message is a tool call at 13:51:52 with no result, its verdict never reached the room, and no seat had anything left to wake it. Stage 4 (`ad84e6e`, 16 seat commits) stayed on the branch `exposure-stage-4`, unmerged. After the outage the human pushed that branch unchanged, so the commits the room refers to can be traced; it is not merged and not part of the scored tree. We did not resume or prompt the room, because any message from us would have been human input in the run. Two smaller deviations from the mandates: the Plan Reviewer made one commit itself (`204ba86`, a one-line plan correction) although reviewers fix nothing, and in stage 1 the Delivery Manager merged on the reviewer's cycle-2 report six minutes before the reviewer's formal "I agree". Reviewers also left five review drafts as untracked files in the result repository; they are not committed | A seat whose message fails to post retries with backoff and re-posts its last verdict; the Delivery Manager treats a seat that is silent past its expected time as a blocker, asks it once for its status, and records the outcome. Not tested: this would change the run we submit |
 
 ### Rehearsal cost
 
@@ -99,7 +123,7 @@ Cache reads are the largest item, about $7.6 of the Claude cost: every step of a
 ## What we reused
 
 - Mandates: based on the Delivery team template from the BAND Library, regrouped under the four headings of the Starfield Labs mandate tutorial. Additions are marked [Factory addition].
-- Mandate check: before the official checker was released, we wrote a small script with an AI assistant (Claude) that applied the rules from the Starfield Labs mandate tutorial: it flagged endpoint paths, status codes, field names in code and superlatives, and checked the four required headings. We built it so we could test the mandates early, during the rehearsal, instead of waiting for the kick-off. All five mandates passed it with 0 findings. Once the official `python -m harness check` from band-ai/starfield-buildathon-2026 became available, we switched to it and no longer use our script, so the script is not part of this repository. Official check on the mandates, 15.12.2026: no gate 1 or gate 4 findings; final result TODO after the run.
+- Mandate check: before the official checker was released, we wrote a small script with an AI assistant (Claude) that applied the rules from the Starfield Labs mandate tutorial: it flagged endpoint paths, status codes, field names in code and superlatives, and checked the four required headings. We built it so we could test the mandates early, during the rehearsal, instead of waiting for the kick-off. All five mandates passed it with 0 findings. Once the official `python -m harness check` from band-ai/starfield-buildathon-2026 became available, we switched to it and no longer use our script, so the script is not part of this repository. Official check on the mandates, 15.12.2026: no gate 1 or gate 4 findings. `harness check` on a fresh clone of the submitted repository, 21.12.2026: gates 1, 2 and the mandate part of gate 4 pass. `harness run --all --mode isolated` on the same clone: stage-1/, stage-2/ and stage-3/ each claim their own stage on the shipped checks (8/8, 12/12, 6/6, earlier suites passing).
 - OpenCode as the runtime for the open-weight seats.
 
 ## Reproduce
@@ -115,4 +139,4 @@ Cache reads are the largest item, about $7.6 of the Claude cost: every step of a
    ```
 
    The parts are separated with `;`, not `&&`: in our test a Claude Code seat received `&&` from a Band message as `&amp;&amp;`.
-6. After the closing report: download the room (Download full session) as `room.json`, run `python -m harness usage <WORKSPACE> --out usage.json`, where `<WORKSPACE>` is the seats' parent folder (on Windows, its WSL path) and every session that is not a seat of the room is left out with `--exclude`, read both for secrets, run `harness check`, and push.
+6. After the closing report: download the room (Band Desktop: room ⋮ → Download → Download full room transcript, or the console's Download full session) as `room.json`, run `python -m harness usage <WORKSPACE> --out usage.json`, where `<WORKSPACE>` is the seats' parent folder (on Windows, its WSL path) and every session that is not a seat of the room is left out with `--exclude`, read both for secrets, run `harness check`, and push.
