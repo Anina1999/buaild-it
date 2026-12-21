@@ -27,6 +27,7 @@ Each author is reviewed by a different model family, so a blind spot of one mode
 | Idle timeout | not applicable | 3600 s (Settings → Runtime → Stop idle agents after; default 600 s). One harness run can take up to an hour, and a stopped seat restarts on its next message and reads its context from the room |
 | Approvals and questions (Settings → Runtime, all seats) | Human approval wait: Deny after 5 minutes; Question timeout: 300 s. A permission ask or a question to the human that slips through is refused on its own, so the run never waits for a person | same |
 | Git identity | `user.name` / `user.email` set per seat, so each commit shows which seat made it | same |
+| Machine | One 2017 ultrabook runs Band Desktop, all five seats, Docker and the harness: 4 logical cores, 8 GB RAM. WSL 2, where Docker and the harness run, has 3.8 GB RAM and 1 GB swap, and one isolated harness run takes 2 vCPU and 3 GiB of it | same |
 
 The room holds these five seats and the human who sent the task.
 
@@ -96,7 +97,7 @@ Stages 1–3 took 21 h 46 min from the task to the third merge. Delivery time in
 | Idle | 01:46 → 04:05 (2 h 19 min) | The Delivery Manager sent the cycle-3 request and went idle; the Code Reviewer's process had already stopped on the 3600 s idle timeout, so no seat worked and no model call was made. The human found the Code Reviewer stopped in the morning and restarted it in Band Desktop (no message); it started a fresh session at 04:05 and picked up the cycle-3 request from the room |
 | Cycle 3 and merge | 04:05 → 05:02 | Re-measure, agreement, isolated check, merge |
 
-About 4.5 hours of the 17 h 38 min were lost to the posting loop and the idle gap, and most of the build time to repeated full lab runs.
+About 4.5 hours of the 17 h 38 min were lost to the posting loop and the idle gap, and most of the build time to repeated full lab runs. The machine added to it: it cannot hold two 3 GiB check containers at once, so heavy checks ran one after another, and time measurements near the 1 s and 10 s limits were noisy. In stage 1 the Code Author found its numbers "several times worse than the first run… machine contention, not the code"; in stage 4 `/health` took 41–53 s instead of 6.7 s while the swap was full, and the Delivery Manager paused the reviewer's checks so the author could measure. The room log does not let us separate how much time this cost.
 
 ## What we tried, what failed, what we changed
 
@@ -153,6 +154,7 @@ Each item comes from a problem in the submitted run. These were not applied: the
 9. **Merge only on an explicit agreement.** In stage 1 the Delivery Manager merged six minutes before the reviewer's "I agree". The manager waits for the agreement message naming the commit it merges.
 10. **One agreement, no echoes.** In stage 4 the Plan Reviewer sent its agreement four times and the Plan Author had to decide not to answer. A seat posts a verdict once and does not answer an echo of its own or the other seat's last message.
 11. **Leave the shared machine and repository clean.** A reviewer's leftover containers slowed the machine in stage 4 (the manager had to ask for a clean-up), and review drafts were left as untracked files in the result repository. Seats remove their containers when a check ends and keep notes outside the result repository.
+12. **A machine that fits the checks.** More memory for WSL (`.wslconfig`) or a stronger machine, and the heavy checks on a different machine from the seats, as the participant guide advises. In the mandates: one heavy container at a time, and the Delivery Manager decides whose turn it is.
 
 ### Rehearsal cost
 
