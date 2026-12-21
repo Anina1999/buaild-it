@@ -76,7 +76,7 @@ Submitted run, cost per seat (tokens from `usage.json` for the Claude seats and 
 | Plan Reviewer + Code Reviewer | deepseek-v4.1-flash-1017 | 421,231,698 prompt, of which 415,259,514 cached | 1,836,873 (597,846 reasoning) | $2.46 (OpenRouter, billed; 1,750 requests) |
 | **Total** | | | | **≈ $227.28** |
 
-The Claude seats ran on a Claude Pro subscription; their cost is the API-equivalent at the official prices. Cache traffic is most of it: cache writes and reads are $179 of the Opus seat's $198, because every step of a long session reads its whole context again. Code Author on Opus is 87% of the total; the two reviewers together are about 1%.
+The Claude seats ran on a Claude Pro subscription; their cost is the API-equivalent at the official prices. Cache traffic is most of it: cache writes and reads are $179 of the Opus seat's $198, because every step of a long session reads its whole context again. Code Author on Opus is 87% of the total; the two reviewers together are about 1%. Band Desktop shows $241 for the room: it prices the DeepSeek tokens at list price without the provider's cache discount (421 M input × $0.036 + 1.84 M output × $0.50 per million ≈ $16.08), while the table uses what OpenRouter billed.
 
 Wall-clock per stage (from the room log):
 
