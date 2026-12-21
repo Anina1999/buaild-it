@@ -1,0 +1,24 @@
+{
+  "workspace": "/mnt/c/Users/ANI/projects",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 856,
+      "cache_write": 6327661,
+      "cache_read": 82704252,
+      "output": 317177,
+      "first": "2026-12-18T07:16:26.817Z",
+      "last": "2026-12-19T12:25:02.565Z",
+      "sessions": 2
+    },
+    "claude-opus-5-5": {
+      "input": 1998,
+      "cache_write": 20394176,
+      "cache_read": 386023517,
+      "output": 918605,
+      "first": "2026-12-18T07:44:52.206Z",
+      "last": "2026-12-19T12:25:11.490Z",
+      "sessions": 1
+    }
+  }
+}
